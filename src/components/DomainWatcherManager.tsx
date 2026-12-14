@@ -46,6 +46,11 @@ import {
 } from 'lucide-react';
 import { DomainWatcher, DiscoveredVideoItem } from '../types';
 import {
+  AUTO_DOMAIN_QUALITY_OPTIONS,
+  AutoDomainQuality,
+  normalizeAutoDomainQuality,
+} from '../utils/domainQuality';
+import {
   getApiBaseUrl,
   getCustomBackendUrl,
   setCustomBackendUrl,
@@ -163,6 +168,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
   const [searchFilter, setSearchFilter] = useState('');
   const [isDownloadingAll, setIsDownloadingAll] = useState(false);
   const [downloadingUrl, setDownloadingUrl] = useState<string | null>(null);
+  const [explorerQuality, setExplorerQuality] = useState<AutoDomainQuality>('360p');
 
   // Unlimited Video Page Add & Pagination State ("unlimite video page add")
   const [currentPage, setCurrentPage] = useState<number>(1);
@@ -187,6 +193,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
   const [nameInput, setNameInput] = useState('xHamster Video Watcher');
   const [intervalMinutes, setIntervalMinutes] = useState<number>(60);
   const [maxVideosPerScan, setMaxVideosPerScan] = useState<number>(15);
+  const [watcherQuality, setWatcherQuality] = useState<AutoDomainQuality>('360p');
   const [autoDownload, setAutoDownload] = useState(true);
   const [autoPostTelegram, setAutoPostTelegram] = useState(true);
   const [scanImmediately, setScanImmediately] = useState(true);
@@ -201,6 +208,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
     domainUrl: string;
     intervalMinutes: number;
     maxVideosPerScan: number;
+    quality: AutoDomainQuality;
     autoDownload: boolean;
     autoPostTelegram: boolean;
     oneVideoOneUpload: boolean;
@@ -673,13 +681,15 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           videos: targets.map((v) => ({ url: v.url, title: v.title })),
+          quality: explorerQuality,
+          format: 'mp4',
           autoPostTelegram: true,
           oneVideoOneUpload: true,
         }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        showToast('success', data.message || `⚡ ${targets.length}টি ভিডিও ১টি ১টি করে ডাউনলোড ও টেলিগ্রামে অটো-আপলোড পাইপলাইনে যুক্ত হয়েছে!`);
+        showToast('success', data.message || `⚡ ${targets.length}টি ভিডিও (${explorerQuality}) ১টি ১টি করে ডাউনলোড ও টেলিগ্রামে অটো-আপলোড পাইপলাইনে যুক্ত হয়েছে!`);
       } else {
         showToast('error', data.error || 'ডাউনলোড শুরু করা যায়নি।');
       }
@@ -691,7 +701,8 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
   };
 
   // Download Single Video & Telegram Auto-Post Pipeline
-  const handleDownloadSingle = async (video: DiscoveredVideoCard) => {
+  const handleDownloadSingle = async (video: DiscoveredVideoCard, qualityOverride?: AutoDomainQuality) => {
+    const selectedQuality = qualityOverride || explorerQuality;
     setDownloadingUrl(video.url);
     try {
       const res = await fetch('/api/crawler/download-single', {
@@ -700,11 +711,14 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
         body: JSON.stringify({
           url: video.url,
           title: video.title,
+          quality: selectedQuality,
+          format: 'mp4',
+          autoPostTelegram: true,
         }),
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        showToast('success', `"${video.title.slice(0, 30)}..." ১ ভিডিও ১ আপলোড পাইপলাইনে যুক্ত হয়েছে!`);
+        showToast('success', `"${video.title.slice(0, 30)}..." (${selectedQuality}) ১ ভিডিও ১ আপলোড পাইপলাইনে যুক্ত হয়েছে!`);
       } else {
         showToast('error', data.error || 'ডাউনলোড ব্যর্থ হয়েছে।');
       }
@@ -726,7 +740,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
       return;
     }
 
-    showToast('info', `"${video.title.slice(0, 30)}..." ডাউনলোড শুরু হচ্ছে...`);
+    showToast('info', `"${video.title.slice(0, 30)}..." (${explorerQuality}) ডাউনলোড শুরু হচ্ছে...`);
     setCardDownloads((prev) => ({
       ...prev,
       [video.url]: {
@@ -744,6 +758,9 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
         body: JSON.stringify({
           url: video.url,
           title: video.title,
+          quality: explorerQuality,
+          format: 'mp4',
+          autoPostTelegram: false,
         }),
       });
       const data = await res.json();
@@ -848,6 +865,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
           name: nameInput.trim() || undefined,
           intervalMinutes,
           maxVideosPerScan,
+          quality: watcherQuality,
           autoDownload,
           autoPostTelegram,
           oneVideoOneUpload,
@@ -1730,7 +1748,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                   </div>
                 </div>
 
-                {/* Filter within results */}
+                {/* Filter within results + Quality Selector */}
                 <div className="flex items-center gap-2 flex-wrap">
                   <div className="relative">
                     <input
@@ -1738,24 +1756,42 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                       value={searchFilter}
                       onChange={(e) => setSearchFilter(e.target.value)}
                       placeholder="ফলাফলে খুঁজুন..."
-                      className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-36 sm:w-48"
+                      className="px-3 py-1.5 bg-slate-950 border border-slate-800 rounded-xl text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-500 w-36 sm:w-44"
                     />
                   </div>
+
+                  <label className="sr-only" htmlFor="explorer-telegram-quality">
+                    Telegram upload quality
+                  </label>
+                  <select
+                    id="explorer-telegram-quality"
+                    aria-label="Telegram upload quality"
+                    value={explorerQuality}
+                    onChange={(e) => setExplorerQuality(normalizeAutoDomainQuality(e.target.value))}
+                    className="px-3 py-2 bg-slate-950 border border-emerald-500/40 rounded-xl text-xs font-semibold text-emerald-300 focus:outline-none focus:border-emerald-400 shrink-0 cursor-pointer"
+                    title="Auto Domain Telegram Upload Quality"
+                  >
+                    {AUTO_DOMAIN_QUALITY_OPTIONS.map((q) => (
+                      <option key={q.value} value={q.value} className="bg-slate-950 text-slate-100">
+                        {q.label}
+                      </option>
+                    ))}
+                  </select>
 
                   {/* Bulk Download Buttons */}
                   <button
                     type="button"
                     onClick={() => handleDownloadBulk(false)}
                     disabled={isDownloadingAll || explorerResult.videos.length === 0}
-                    className="px-4 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-600/20"
-                    title="সকল ভিডিও একসাথে ডাউনলোড করে টেলিগ্রামে পোস্ট করুন"
+                    className="px-4 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-lg shadow-emerald-600/20 whitespace-nowrap shrink-0"
+                    title={`সকল ভিডিও (${explorerQuality}) একসাথে ডাউনলোড করে টেলিগ্রামে পোস্ট করুন`}
                   >
                     {isDownloadingAll ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <Zap className="w-3.5 h-3.5" />
                     )}
-                    <span>🚀 সবগুলো এক ক্লিকে ডাউনলোড (All Soo)</span>
+                    <span>🚀 {explorerQuality} অটো-আপলোড (All Soo)</span>
                   </button>
 
                   {selectedVideos.size > 0 && selectedVideos.size < explorerResult.videos.length && (
@@ -1763,9 +1799,9 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                       type="button"
                       onClick={() => handleDownloadBulk(true)}
                       disabled={isDownloadingAll}
-                      className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-md"
+                      className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-md whitespace-nowrap shrink-0"
                     >
-                      <span>সিলেক্টেড ({selectedVideos.size}) টি</span>
+                      <span>সিলেক্টেড ({selectedVideos.size}) · {explorerQuality}</span>
                     </button>
                   )}
                 </div>
@@ -2315,6 +2351,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                               domainUrl: watcher.domainUrl,
                               intervalMinutes: watcher.intervalMinutes,
                               maxVideosPerScan: watcher.maxVideosPerScan || 15,
+                              quality: normalizeAutoDomainQuality(watcher.quality, watcher.autoPostTelegram ? '360p' : 'best'),
                               autoDownload: watcher.autoDownload,
                               autoPostTelegram: watcher.autoPostTelegram,
                               oneVideoOneUpload: watcher.oneVideoOneUpload !== false,
@@ -2359,9 +2396,10 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                     {/* Footer counters */}
                     <div className="mt-3 pt-2.5 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400 flex-wrap gap-2">
                       <div className="flex items-center gap-3 flex-wrap">
-                        <span>🎯 প্রাপ্ত ভিডিও: <b className="text-slate-200 font-mono">{watcher.totalDiscovered || 0}</b></span>
-                        <span>⬇️ ডাউনলোডেড: <b className="text-slate-200 font-mono">{watcher.totalDownloaded || 0}</b></span>
+                        <span>🎯 প্রাপ্ত ভিডিও: <b className="text-slate-200 font-mono tabular-nums">{watcher.totalDiscovered || 0}</b></span>
+                        <span>⬇️ ডাউনলোডেড: <b className="text-slate-200 font-mono tabular-nums">{watcher.totalDownloaded || 0}</b></span>
                         <span>📢 টেলিগ্রাম অটো-পোস্ট: <b className="text-emerald-400 font-mono">{watcher.autoPostTelegram ? 'ON' : 'OFF'}</b></span>
+                        <span>🎬 কোয়ালিটি: <b className="text-cyan-300 font-mono tabular-nums">{normalizeAutoDomainQuality(watcher.quality, watcher.autoPostTelegram ? '360p' : 'best')} MP4</b></span>
                         <span>🔄 অটো মিরর: <b className="text-cyan-400 font-mono">{watcher.autoMirrorUpdate !== false ? 'ON' : 'OFF'}</b></span>
                         {watcher.resolvedMirror && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-950/70 border border-cyan-500/30 text-cyan-300 font-mono">
@@ -2486,7 +2524,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
               </div>
             </div>
 
-            {/* Max Videos & Options */}
+            {/* Max Videos, Quality & Options */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
               <div>
                 <label className="block text-xs font-semibold text-slate-200 mb-1.5">
@@ -2504,7 +2542,26 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                 </select>
               </div>
 
-              <div className="space-y-2 pt-1">
+              <div>
+                <label htmlFor="watcher-add-quality" className="block text-xs font-semibold text-slate-200 mb-1.5">
+                  টেলিগ্রাম অটো-আপলোড কোয়ালিটি (Upload Quality):
+                </label>
+                <select
+                  id="watcher-add-quality"
+                  value={watcherQuality}
+                  onChange={(e) => setWatcherQuality(normalizeAutoDomainQuality(e.target.value))}
+                  className="w-full px-3.5 py-2 bg-slate-950 border border-emerald-500/40 rounded-xl text-xs font-semibold text-emerald-300 focus:outline-none focus:border-emerald-400"
+                >
+                  {AUTO_DOMAIN_QUALITY_OPTIONS.map((q) => (
+                    <option key={q.value} value={q.value} className="bg-slate-950 text-slate-100">
+                      {q.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-2 pt-1">
                 <label className="flex items-center space-x-2.5 cursor-pointer">
                   <input
                     type="checkbox"
@@ -2566,7 +2623,6 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                   </span>
                 </label>
               </div>
-            </div>
 
             {/* Submit Button */}
             <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-800">
@@ -2986,7 +3042,7 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-semibold text-slate-300 mb-1">অটো-স্ক্যান সময়</label>
                   <select
@@ -3015,6 +3071,22 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                     <option value={15}>১৫টি</option>
                     <option value={30}>৩০টি</option>
                     <option value={50}>৫০টি</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="watcher-edit-quality" className="block font-semibold text-slate-300 mb-1">আপলোড কোয়ালিটি</label>
+                  <select
+                    id="watcher-edit-quality"
+                    value={editingWatcher.quality}
+                    onChange={(e) => setEditingWatcher({ ...editingWatcher, quality: normalizeAutoDomainQuality(e.target.value) })}
+                    className="w-full px-3 py-2 bg-slate-950 border border-emerald-500/40 rounded-xl text-emerald-300 font-semibold focus:outline-none focus:border-emerald-400"
+                  >
+                    {AUTO_DOMAIN_QUALITY_OPTIONS.map((q) => (
+                      <option key={q.value} value={q.value} className="bg-slate-950 text-slate-100">
+                        {q.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -3135,6 +3207,10 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      const watcherQuality = normalizeAutoDomainQuality(
+                        selectedWatcher.quality,
+                        selectedWatcher.autoPostTelegram ? '360p' : 'best'
+                      );
                       const vids = selectedWatcher.discoveredItems.map((item) => ({
                         url: item.url,
                         title: item.title,
@@ -3142,18 +3218,24 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
                       fetch('/api/crawler/download-all', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ videos: vids, autoPostTelegram: true, oneVideoOneUpload: true }),
+                        body: JSON.stringify({
+                          videos: vids,
+                          quality: watcherQuality,
+                          format: 'mp4',
+                          autoPostTelegram: true,
+                          oneVideoOneUpload: true,
+                        }),
                       })
                         .then((r) => r.json())
                         .then((d) => {
-                          if (d.success) showToast('success', `${vids.length}টি ভিডিও ১ ভিডিও ১ আপলোড পাইপলাইনে যুক্ত হয়েছে!`);
+                          if (d.success) showToast('success', `${vids.length}টি ভিডিও (${watcherQuality}) ১ ভিডিও ১ আপলোড পাইপলাইনে যুক্ত হয়েছে!`);
                         })
                         .catch((e) => showToast('error', e.message));
                     }}
                     className="px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/30 text-emerald-300 font-bold transition-all flex items-center gap-1.5 cursor-pointer"
                   >
                     <Zap className="w-3.5 h-3.5" />
-                    <span>সবগুলো ১ ভিডিও ১ আপলোড</span>
+                    <span>সবগুলো {normalizeAutoDomainQuality(selectedWatcher.quality, '360p')} অটো-আপলোড</span>
                   </button>
                 )}
               </div>
@@ -3212,12 +3294,15 @@ export const DomainWatcherManager: React.FC<DomainWatcherManagerProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => handleDownloadSingle({
-                          url: item.url,
-                          title: item.title,
-                          source: selectedWatcher.name,
-                          type: 'video',
-                        })}
+                        onClick={() => handleDownloadSingle(
+                          {
+                            url: item.url,
+                            title: item.title,
+                            source: selectedWatcher.name,
+                            type: 'video',
+                          },
+                          normalizeAutoDomainQuality(selectedWatcher.quality, '360p')
+                        )}
                         className="p-1.5 text-emerald-400 hover:text-emerald-200 bg-emerald-950/60 hover:bg-emerald-900 border border-emerald-500/30 rounded-lg cursor-pointer transition-colors"
                         title="১ ভিডিও ১ আপলোড (ডাউনলোড ও টেলিগ্রামে পোস্ট)"
                       >

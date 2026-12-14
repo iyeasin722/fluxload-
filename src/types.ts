@@ -395,6 +395,7 @@ export interface DomainWatcher {
   intervalMinutes: number;
   autoDownload: boolean;
   autoPostTelegram: boolean;
+  quality?: VideoQuality | string;
   oneVideoOneUpload?: boolean;
   targetChats?: string[];
   maxVideosPerScan: number;

@@ -21,6 +21,15 @@ const archiver: any = (archiverModule as any).default || archiverModule;
 
 import { getOrCreateUser, saveDownloadToHistory, getUserDownloadHistory } from "./src/db/users.ts";
 import { requireAuth, type AuthRequest } from "./src/middleware/auth.ts";
+import { normalizeAutoDomainQuality, selectBestStreamVariant, shouldAutoPostTaskToTelegram } from "./src/utils/domainQuality.ts";
+import { evaluateAutoUploadSystemReadiness, parseBotUploadCommand } from "./src/utils/telegramAutoUpload.ts";
+import {
+  computeWebhookLogMetrics,
+  filterWebhookLogs,
+  formatTelegramPreviewText,
+  summarizeIncomingTelegramUpdate,
+  type TelegramWebhookLogEntry,
+} from "./src/utils/webhookLogs.ts";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -2091,6 +2100,10 @@ interface QueuedBatchJob {
   format?: string;
   title?: string;
   bdixSpeed?: boolean;
+  forceTelegramBroadcast?: boolean;
+  skipTelegramBroadcast?: boolean;
+  customTelegramCaption?: string;
+  customTelegramTargets?: string[];
 }
 
 const batchDownloadQueue: QueuedBatchJob[] = [];
@@ -2106,11 +2119,16 @@ function triggerNextInBatchQueue() {
     if (!nextJob) break;
     const existingTask = activeTasks.get(nextJob.taskId);
     if (existingTask && existingTask.status === "queued") {
-      console.log(`[Batch Queue] Triggering next video in queue: ${nextJob.taskId} (URL: ${nextJob.url})`);
+      console.log(`[Batch Queue] Triggering next video in queue: ${nextJob.taskId} (URL: ${nextJob.url}, Quality: ${nextJob.quality})`);
       existingTask.status = "downloading";
       existingTask.speed = "Connecting...";
       existingTask.progress = 1;
-      executeDownloadTask(nextJob.taskId, nextJob.url, nextJob.type, nextJob.quality, nextJob.format, nextJob.title, nextJob.bdixSpeed !== false);
+      executeDownloadTask(nextJob.taskId, nextJob.url, nextJob.type, nextJob.quality, nextJob.format, nextJob.title, nextJob.bdixSpeed !== false, {
+        forceTelegramBroadcast: nextJob.forceTelegramBroadcast,
+        skipTelegramBroadcast: nextJob.skipTelegramBroadcast,
+        customTelegramCaption: nextJob.customTelegramCaption,
+        customTelegramTargets: nextJob.customTelegramTargets,
+      });
       activeCount++;
     }
   }
@@ -2126,6 +2144,10 @@ export interface DownloadExtraOptions {
   embedThumbnail?: boolean;
   rateLimit?: string;
   scheduledAt?: number;
+  forceTelegramBroadcast?: boolean;
+  skipTelegramBroadcast?: boolean;
+  customTelegramCaption?: string;
+  customTelegramTargets?: string[];
 }
 
 // Prohibited test video detector (blocks Rick Roll, dummy test files, etc.)
@@ -2236,6 +2258,10 @@ function executeDownloadTask(
   };
 
   activeTasks.set(taskId, task);
+  if (options?.forceTelegramBroadcast) (task as any).forceTelegramBroadcast = true;
+  if (options?.skipTelegramBroadcast) (task as any).skipTelegramBroadcast = true;
+  if (options?.customTelegramCaption) (task as any).customTelegramCaption = options.customTelegramCaption;
+  if (options?.customTelegramTargets) (task as any).customTelegramTargets = options.customTelegramTargets;
 
   const isTikTok = url.toLowerCase().includes("tiktok") || url.toLowerCase().includes("douyin");
   const isInstagram = url.toLowerCase().includes("instagram.com");
@@ -2751,14 +2777,9 @@ function executeDownloadTask(
         let directTarget = xhDirect?.masterPlaylistUrl || xhDirect?.directMp4Url;
         let effectiveFmt = type === "audio" ? "bestaudio/best" : "best";
         if (type !== "audio" && xhDirect?.variants && xhDirect.variants.length > 0) {
-          const reqQ = (quality || "best").toLowerCase();
-          if (reqQ !== "best" && reqQ !== "auto") {
-            const targetH = reqQ === "4k" ? 2160 : (parseInt(reqQ, 10) || 720);
-            const exact = xhDirect.variants.find(v => v.quality === reqQ);
-            const bounded = [...xhDirect.variants].reverse().find(v => v.height <= targetH);
-            directTarget = exact?.url || bounded?.url || xhDirect.variants[xhDirect.variants.length - 1].url;
-          } else {
-            directTarget = xhDirect.variants[xhDirect.variants.length - 1].url || directTarget;
+          const picked = selectBestStreamVariant(xhDirect.variants, quality || "best");
+          if (picked?.url) {
+            directTarget = picked.url;
           }
         }
         if (directTarget) {
@@ -3430,6 +3451,7 @@ interface DomainWatcherRecord {
   intervalMinutes: number;
   autoDownload: boolean;
   autoPostTelegram: boolean;
+  quality?: string;
   oneVideoOneUpload?: boolean;
   targetChats?: string[];
   maxVideosPerScan: number;
@@ -3509,6 +3531,7 @@ function getDomainWatchers(): DomainWatcherRecord[] {
       if (Array.isArray(list)) {
         return list.map((w: DomainWatcherRecord) => ({
           ...w,
+          quality: normalizeAutoDomainQuality(w.quality, w.autoPostTelegram !== false ? "360p" : "best"),
           isApprovedDomain: isPreApprovedDomain(w.domainUrl),
           userAuthorized: w.userAuthorized ?? isPreApprovedDomain(w.domainUrl),
         }));
@@ -3519,6 +3542,7 @@ function getDomainWatchers(): DomainWatcherRecord[] {
       if (Array.isArray(list)) {
         return list.map((w: DomainWatcherRecord) => ({
           ...w,
+          quality: normalizeAutoDomainQuality(w.quality, w.autoPostTelegram !== false ? "360p" : "best"),
           isApprovedDomain: isPreApprovedDomain(w.domainUrl),
           userAuthorized: w.userAuthorized ?? isPreApprovedDomain(w.domainUrl),
         }));
@@ -4048,33 +4072,43 @@ async function triggerDomainWatcherScan(watcher: DomainWatcherRecord): Promise<{
         discItem.taskId = taskId;
 
         const isOneByOne = watcher.oneVideoOneUpload !== false;
+        const watcherQuality = normalizeAutoDomainQuality(
+          watcher.quality,
+          watcher.autoPostTelegram !== false ? "360p" : "best"
+        );
+        const taskTelegramOpts = {
+          forceTelegramBroadcast: Boolean(watcher.autoPostTelegram),
+          skipTelegramBroadcast: !watcher.autoPostTelegram,
+          customTelegramTargets: Array.isArray(watcher.targetChats) && watcher.targetChats.length > 0 ? watcher.targetChats : undefined,
+        };
         const activeCount = Array.from(activeTasks.values()).filter(
           (t) => t.status === "downloading" || t.status === "processing"
         ).length;
 
         if (!isOneByOne || (activeCount === 0 && startedTasks === 0)) {
-          console.log(`[Domain Watcher 1-Video-1-Upload] Starting download immediately: ${taskId} (${v.title || v.url})`);
+          console.log(`[Domain Watcher 1-Video-1-Upload] Starting ${watcherQuality} download immediately: ${taskId} (${v.title || v.url})`);
           executeDownloadTask(
             taskId,
             v.url,
             "video",
-            "best",
+            watcherQuality,
             "mp4",
             v.title,
-            true
+            true,
+            taskTelegramOpts
           );
         } else {
-          console.log(`[Domain Watcher 1-Video-1-Upload] Queuing for sequential 1-by-1 download & auto-upload: ${taskId}`);
+          console.log(`[Domain Watcher 1-Video-1-Upload] Queuing ${watcherQuality} sequential 1-by-1 download & auto-upload: ${taskId}`);
           const queuedTask: ActiveTask = {
             id: taskId,
             url: v.url,
             type: "video",
-            quality: "best",
+            quality: watcherQuality,
             format: "mp4",
             title: v.title,
             status: "queued",
             progress: 0,
-            speed: "Queued (1 Video 1 Upload Pipeline)",
+            speed: `Queued (${watcherQuality} · 1 Video 1 Upload)`,
             downloadedSize: "0 MB",
             totalSize: "In queue",
             eta: "--:--",
@@ -4084,10 +4118,11 @@ async function triggerDomainWatcherScan(watcher: DomainWatcherRecord): Promise<{
             taskId,
             url: v.url,
             type: "video",
-            quality: "best",
+            quality: watcherQuality,
             format: "mp4",
             title: v.title,
             bdixSpeed: true,
+            ...taskTelegramOpts,
           });
           discItem.status = 'queued';
         }
@@ -4169,7 +4204,7 @@ app.get("/api/crawler/watchers", (req, res) => {
 
 // API: Create new domain watcher
 app.post("/api/crawler/watchers", async (req, res) => {
-  const { domainUrl, name, intervalMinutes, autoDownload, autoPostTelegram, maxVideosPerScan, scanNow, userAuthorized, oneVideoOneUpload, autoMirrorUpdate } = req.body || {};
+  const { domainUrl, name, intervalMinutes, autoDownload, autoPostTelegram, quality, maxVideosPerScan, scanNow, userAuthorized, oneVideoOneUpload, autoMirrorUpdate } = req.body || {};
 
   if (!domainUrl || typeof domainUrl !== "string" || domainUrl.trim().length < 3) {
     return safeJson(res, 400, { error: "ডোমেইন বা ওয়েবসাইট URL প্রদান করা আবশ্যক (e.g. xhamster.com/videos বা xhamster.com/video)" });
@@ -4191,6 +4226,8 @@ app.post("/api/crawler/watchers", async (req, res) => {
 
   const parsedInterval = parseInt(intervalMinutes, 10);
   const intervalMin = isNaN(parsedInterval) ? 60 : parsedInterval;
+  const resolvedAutoPost = autoPostTelegram !== false;
+  const resolvedQuality = normalizeAutoDomainQuality(quality, resolvedAutoPost ? "360p" : "best");
   const newWatcher: DomainWatcherRecord = {
     id: `dw_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     name: (name && name.trim()) || (approved ? "xHamster Video Watcher" : hostname),
@@ -4200,7 +4237,8 @@ app.post("/api/crawler/watchers", async (req, res) => {
     autoMirrorUpdate: autoMirrorUpdate !== false,
     intervalMinutes: intervalMin,
     autoDownload: autoDownload !== false,
-    autoPostTelegram: autoPostTelegram !== false,
+    autoPostTelegram: resolvedAutoPost,
+    quality: resolvedQuality,
     oneVideoOneUpload: oneVideoOneUpload !== false,
     maxVideosPerScan: Math.max(1, Math.min(50, parseInt(maxVideosPerScan, 10) || 15)),
     status: 'active',
@@ -4247,6 +4285,7 @@ app.put("/api/crawler/watchers/:id", async (req, res) => {
     intervalMinutes,
     autoDownload,
     autoPostTelegram,
+    quality,
     oneVideoOneUpload,
     maxVideosPerScan,
     autoMirrorUpdate,
@@ -4291,6 +4330,9 @@ app.put("/api/crawler/watchers/:id", async (req, res) => {
   }
   if (autoDownload !== undefined) watcher.autoDownload = Boolean(autoDownload);
   if (autoPostTelegram !== undefined) watcher.autoPostTelegram = Boolean(autoPostTelegram);
+  if (quality !== undefined) {
+    watcher.quality = normalizeAutoDomainQuality(quality, watcher.autoPostTelegram !== false ? "360p" : "best");
+  }
   if (oneVideoOneUpload !== undefined) watcher.oneVideoOneUpload = Boolean(oneVideoOneUpload);
   if (autoMirrorUpdate !== undefined) watcher.autoMirrorUpdate = Boolean(autoMirrorUpdate);
   if (userAuthorized !== undefined) watcher.userAuthorized = watcher.isApprovedDomain || Boolean(userAuthorized);
@@ -4863,13 +4905,19 @@ app.delete("/api/crawler/watchers/:id/videos", (req, res) => {
 // API: Batch Download All (or Selected) Discovered Videos
 // "ডোমেইন দিয়ে খুজে খুজে ডাউনলোড করা যাবে যেমন xhamster.com/video all soo" & "1video 1 uplode"
 app.post("/api/crawler/download-all", async (req, res) => {
-  const { videos, quality = "best", format = "mp4", autoPostTelegram = true, oneVideoOneUpload = true } = req.body || {};
+  const { videos, quality, format = "mp4", autoPostTelegram = true, oneVideoOneUpload = true } = req.body || {};
 
   if (!Array.isArray(videos) || videos.length === 0) {
     return safeJson(res, 400, { error: "কোনো ভিডিও প্রদান করা হয়নি।" });
   }
 
-  const startedList: Array<{ taskId: string; url: string; title: string; status: string }> = [];
+  const resolvedAutoPost = autoPostTelegram !== false;
+  const resolvedQuality = normalizeAutoDomainQuality(quality, resolvedAutoPost ? "360p" : "best");
+  const taskTelegramOpts = {
+    forceTelegramBroadcast: resolvedAutoPost,
+    skipTelegramBroadcast: !resolvedAutoPost,
+  };
+  const startedList: Array<{ taskId: string; url: string; title: string; status: string; quality: string }> = [];
 
   for (let i = 0; i < videos.length; i++) {
     const v = videos[i];
@@ -4887,12 +4935,12 @@ app.post("/api/crawler/download-all", async (req, res) => {
         id: taskId,
         url: v.url,
         type: "video",
-        quality: quality,
+        quality: resolvedQuality,
         format: format,
         title: title,
         status: "queued",
         progress: 0,
-        speed: "Queued (1 Video 1 Upload Pipeline)",
+        speed: `Queued (${resolvedQuality} · 1 Video 1 Upload)`,
         downloadedSize: "0 MB",
         totalSize: "In queue",
         eta: "--:--",
@@ -4902,59 +4950,71 @@ app.post("/api/crawler/download-all", async (req, res) => {
         taskId,
         url: v.url,
         type: "video",
-        quality,
+        quality: resolvedQuality,
         format,
         title,
         bdixSpeed: true,
+        ...taskTelegramOpts,
       });
-      startedList.push({ taskId, url: v.url, title, status: "queued" });
+      startedList.push({ taskId, url: v.url, title, status: "queued", quality: resolvedQuality });
     } else {
       executeDownloadTask(
         taskId,
         v.url,
         "video",
-        quality,
+        resolvedQuality,
         format,
         title,
-        true
+        true,
+        taskTelegramOpts
       );
-      startedList.push({ taskId, url: v.url, title, status: "downloading" });
+      startedList.push({ taskId, url: v.url, title, status: "downloading", quality: resolvedQuality });
     }
   }
 
   safeJson(res, 200, {
     success: true,
+    quality: resolvedQuality,
+    autoPostTelegram: resolvedAutoPost,
     totalStarted: startedList.length,
     tasks: startedList,
     oneVideoOneUpload: !!oneVideoOneUpload,
     message: oneVideoOneUpload
-      ? `⚡ ${startedList.length}টি ভিডিও ১টি ১টি করে ডাউনলোড ও টেলিগ্রামে অটো-আপলোড পাইপলাইনে যুক্ত হয়েছে!`
-      : `${startedList.length}টি ভিডিও এক ক্লিকে ডাউনলোড ও টেলিগ্রাম অটো-পোস্ট কিউতে যুক্ত হয়েছে!`,
+      ? `⚡ ${startedList.length}টি ভিডিও (${resolvedQuality}) ১টি ১টি করে ডাউনলোড ও টেলিগ্রামে অটো-আপলোড পাইপলাইনে যুক্ত হয়েছে!`
+      : `${startedList.length}টি ভিডিও (${resolvedQuality}) ডাউনলোড ও টেলিগ্রাম অটো-পোস্ট কিউতে যুক্ত হয়েছে!`,
   });
 });
 
 // API: Download Single Video from Domain Explorer
 app.post("/api/crawler/download-single", async (req, res) => {
-  const { url, title, quality = "best", format = "mp4" } = req.body || {};
+  const { url, title, quality, format = "mp4", autoPostTelegram = true } = req.body || {};
   if (!url || typeof url !== "string") {
     return safeJson(res, 400, { error: "url is required" });
   }
 
+  const resolvedAutoPost = autoPostTelegram !== false;
+  const resolvedQuality = normalizeAutoDomainQuality(quality, resolvedAutoPost ? "360p" : "best");
   const taskId = `single_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   executeDownloadTask(
     taskId,
     url,
     "video",
-    quality,
+    resolvedQuality,
     format,
     title,
-    true
+    true,
+    {
+      forceTelegramBroadcast: resolvedAutoPost,
+      skipTelegramBroadcast: !resolvedAutoPost,
+    }
   );
 
   safeJson(res, 200, {
     success: true,
     taskId,
-    message: `ভিডিও ডাউনলোড শুরু হয়েছে!`,
+    quality: resolvedQuality,
+    autoPostTelegram: resolvedAutoPost,
+    message: `${resolvedQuality} ভিডিও ডাউনলোড${resolvedAutoPost ? " ও টেলিগ্রাম অটো-আপলোড" : ""} শুরু হয়েছে!`,
   });
 });
 
@@ -6442,6 +6502,71 @@ function appendTelegramHistory(entry: TelegramHistoryEntry) {
   }
 }
 
+const TELEGRAM_WEBHOOK_LOGS_PATH = path.join(process.cwd(), "telegram_webhook_logs.json");
+const TELEGRAM_WEBHOOK_LOGS_TMP_PATH = path.join(process.cwd(), "tmp", "telegram_webhook_logs.json");
+let webhookEventLogsCache: TelegramWebhookLogEntry[] | null = null;
+
+function getTelegramWebhookLogs(): TelegramWebhookLogEntry[] {
+  if (webhookEventLogsCache) return webhookEventLogsCache;
+  for (const p of [TELEGRAM_WEBHOOK_LOGS_PATH, TELEGRAM_WEBHOOK_LOGS_TMP_PATH]) {
+    if (fs.existsSync(p)) {
+      try {
+        const raw = fs.readFileSync(p, "utf-8");
+        const list = JSON.parse(raw);
+        if (Array.isArray(list)) {
+          webhookEventLogsCache = list;
+          return webhookEventLogsCache;
+        }
+      } catch {}
+    }
+  }
+  webhookEventLogsCache = [];
+  return webhookEventLogsCache;
+}
+
+function saveTelegramWebhookLogs(list: TelegramWebhookLogEntry[]) {
+  const sliced = list.slice(0, 250);
+  webhookEventLogsCache = sliced;
+  try {
+    const data = JSON.stringify(sliced, null, 2);
+    if (!fs.existsSync(path.dirname(TELEGRAM_WEBHOOK_LOGS_TMP_PATH))) {
+      fs.mkdirSync(path.dirname(TELEGRAM_WEBHOOK_LOGS_TMP_PATH), { recursive: true });
+    }
+    fs.writeFileSync(TELEGRAM_WEBHOOK_LOGS_PATH, data, "utf-8");
+    fs.writeFileSync(TELEGRAM_WEBHOOK_LOGS_TMP_PATH, data, "utf-8");
+  } catch (err) {
+    console.warn("[Webhook Logs Save Error]", err);
+  }
+}
+
+function appendTelegramWebhookLog(
+  partial: Omit<TelegramWebhookLogEntry, "id" | "timestamp"> & { id?: string; timestamp?: string }
+) {
+  try {
+    const existing = getTelegramWebhookLogs();
+    const entry: TelegramWebhookLogEntry = {
+      id: partial.id || `whlog_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: partial.timestamp || new Date().toISOString(),
+      direction: partial.direction,
+      source: partial.source,
+      eventType: partial.eventType,
+      method: partial.method,
+      status: partial.status,
+      chatId: partial.chatId,
+      senderLabel: partial.senderLabel,
+      messagePreview: (partial.messagePreview || "").slice(0, 180),
+      latencyMs: partial.latencyMs,
+      httpStatus: partial.httpStatus,
+      error: partial.error,
+      updateId: partial.updateId,
+      postUrl: partial.postUrl,
+    };
+    saveTelegramWebhookLogs([entry, ...existing.filter((e) => e.id !== entry.id)]);
+  } catch (err) {
+    console.warn("[Append Webhook Log Error]", err);
+  }
+}
+
 const TELEGRAM_CHANNELS_BACKUP_PATH = path.join(process.cwd(), "telegram_channels_permanent.json");
 
 interface TelegramChannelEntry {
@@ -6469,17 +6594,25 @@ interface SavedTelegramConfig {
   maxUploadGb?: number;
   uploadDeliveryMode?: 'smart_10gb' | 'direct_50mb' | 'local_2gb';
   localApiServerUrl?: string;
+  autoUploadQuality?: string;
 }
 
 // Telegram API rate limit & health monitoring
 const telegramApiLog: number[] = [];
+const telegramBroadcastLog: number[] = [];
 let telegramFloodWaitUntil = 0;
 
-function recordTelegramApiCall() {
+function recordTelegramApiCall(isBroadcastWrite = true) {
   const now = Date.now();
   telegramApiLog.push(now);
   while (telegramApiLog.length > 0 && telegramApiLog[0] < now - 120000) {
     telegramApiLog.shift();
+  }
+  if (isBroadcastWrite) {
+    telegramBroadcastLog.push(now);
+    while (telegramBroadcastLog.length > 0 && telegramBroadcastLog[0] < now - 120000) {
+      telegramBroadcastLog.shift();
+    }
   }
 }
 
@@ -6533,6 +6666,7 @@ function getSavedTelegramConfig(): SavedTelegramConfig {
             maxUploadGb: parsed.maxUploadGb || 10,
             uploadDeliveryMode: parsed.uploadDeliveryMode || "smart_10gb",
             localApiServerUrl: parsed.localApiServerUrl || "",
+            autoUploadQuality: normalizeAutoDomainQuality(parsed.autoUploadQuality, "360p"),
           };
           break;
         }
@@ -6554,6 +6688,7 @@ function getSavedTelegramConfig(): SavedTelegramConfig {
       removeSizeLimit: true,
       maxUploadGb: 10,
       uploadDeliveryMode: "smart_10gb",
+      autoUploadQuality: "360p",
     };
   }
 
@@ -7050,6 +7185,7 @@ async function broadcastMediaFileToTelegramChannels(opts: {
             const res = await fetch(`${targetBaseUrl}/bot${channelToken}/${isAudio ? "sendAudio" : "sendVideo"}`, {
               method: "POST",
               body: form,
+              signal: AbortSignal.timeout(180000),
             });
             uploadData = await res.json();
           } finally {
@@ -7097,6 +7233,18 @@ async function broadcastMediaFileToTelegramChannels(opts: {
             durationSeconds: Math.round(totalDurationSec),
             status: 'completed',
           });
+          appendTelegramWebhookLog({
+            direction: "outbound",
+            source: "bot_api",
+            eventType: "media_upload",
+            method: isAudio ? "sendAudio" : "sendVideo",
+            status: "delivered",
+            chatId,
+            messagePreview: `${task?.title || postCaption} (${formattedSize})`,
+            latencyMs: Date.now() - overallStartTime,
+            httpStatus: 200,
+            postUrl: channelPostUrl || undefined,
+          });
         } else {
           // Check for rate limit flood wait
           if (uploadData.error_code === 429 || uploadData.parameters?.retry_after) {
@@ -7137,6 +7285,18 @@ async function broadcastMediaFileToTelegramChannels(opts: {
             status: 'failed',
             error: friendlyErr,
           });
+          appendTelegramWebhookLog({
+            direction: "outbound",
+            source: "bot_api",
+            eventType: "media_upload",
+            method: isAudio ? "sendAudio" : "sendVideo",
+            status: "failed",
+            chatId,
+            messagePreview: `${task?.title || postCaption} (${formattedSize})`,
+            latencyMs: Date.now() - overallStartTime,
+            httpStatus: Number(uploadData?.error_code || 400),
+            error: friendlyErr,
+          });
         }
       } catch (err: any) {
         results.push({
@@ -7157,6 +7317,18 @@ async function broadcastMediaFileToTelegramChannels(opts: {
           uploadedAt: new Date().toISOString(),
           durationSeconds: Math.round((Date.now() - overallStartTime) / 1000),
           status: 'failed',
+          error: err.message || "Network or gateway failure",
+        });
+        appendTelegramWebhookLog({
+          direction: "outbound",
+          source: "bot_api",
+          eventType: "media_upload",
+          method: isAudio ? "sendAudio" : "sendVideo",
+          status: "failed",
+          chatId,
+          messagePreview: `${task?.title || postCaption} (${formattedSize})`,
+          latencyMs: Date.now() - overallStartTime,
+          httpStatus: 500,
           error: err.message || "Network or gateway failure",
         });
       }
@@ -7405,6 +7577,18 @@ async function broadcastMediaFileToTelegramChannels(opts: {
           durationSeconds: Math.round((Date.now() - overallStartTime) / 1000),
           status: 'completed',
         });
+        appendTelegramWebhookLog({
+          direction: "outbound",
+          source: "bot_api",
+          eventType: "media_upload",
+          method: "sendVideo",
+          status: "delivered",
+          chatId,
+          messagePreview: `${task?.title || postCaption} (${createdParts.length} parts · ${formattedSize})`,
+          latencyMs: Date.now() - overallStartTime,
+          httpStatus: 200,
+          postUrl: channelPostUrl || undefined,
+        });
       } else {
         const splitErr = st.err || "Failed to upload split parts to channel";
         results.push({
@@ -7426,6 +7610,18 @@ async function broadcastMediaFileToTelegramChannels(opts: {
           uploadedAt: new Date().toISOString(),
           durationSeconds: Math.round((Date.now() - overallStartTime) / 1000),
           status: 'failed',
+          error: splitErr,
+        });
+        appendTelegramWebhookLog({
+          direction: "outbound",
+          source: "bot_api",
+          eventType: "media_upload",
+          method: "sendVideo",
+          status: "failed",
+          chatId,
+          messagePreview: `${task?.title || postCaption} (${formattedSize})`,
+          latencyMs: Date.now() - overallStartTime,
+          httpStatus: 400,
           error: splitErr,
         });
       }
@@ -7609,9 +7805,14 @@ async function autoUploadCompletedTaskToTelegram(task: ActiveTask) {
   try {
     const cfg = getSavedTelegramConfig();
     if (!cfg.botToken) return;
-    const isExplicitBotPost = Boolean((task as any).forceTelegramBroadcast);
-    if (!isExplicitBotPost && (cfg.botPaused || cfg.autoSend === false)) {
-      console.log(`[Auto-Telegram] Skipped auto-upload for ${task.id} (${cfg.botPaused ? "Master Bot Paused" : "Auto-Send Disabled"}).`);
+    const shouldPost = shouldAutoPostTaskToTelegram({
+      botPaused: Boolean(cfg.botPaused),
+      globalAutoSend: cfg.autoSend !== false,
+      forceTelegramBroadcast: Boolean((task as any).forceTelegramBroadcast),
+      skipTelegramBroadcast: Boolean((task as any).skipTelegramBroadcast),
+    });
+    if (!shouldPost) {
+      console.log(`[Auto-Telegram] Skipped auto-upload for ${task.id} (${(task as any).skipTelegramBroadcast ? "Auto-Post Disabled for Task" : cfg.botPaused ? "Master Bot Paused" : "Auto-Send Disabled"}).`);
       return;
     }
 
@@ -8704,18 +8905,89 @@ async function telegramBotApiCall(
   timeoutMs = 7000
 ): Promise<any> {
   const baseUrl = (localApiServerUrl && localApiServerUrl.trim()) || "https://api.telegram.org";
-  recordTelegramApiCall();
-  const res = await fetch(`${baseUrl}/bot${token}/${method}`, {
-    method: payload ? "POST" : "GET",
-    headers: payload ? { "Content-Type": "application/json" } : undefined,
-    body: payload ? JSON.stringify(payload) : undefined,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const data = await res.json();
-  if (!data?.ok && data?.parameters?.retry_after) {
-    telegramFloodWaitUntil = Date.now() + Number(data.parameters.retry_after) * 1000;
+  const isReadMethod =
+    method === "getMe" ||
+    method === "getUpdates" ||
+    method === "getWebhookInfo" ||
+    method === "getMyName" ||
+    method === "getMyDescription" ||
+    method === "getMyShortDescription" ||
+    method === "getMyCommands" ||
+    method === "getChat" ||
+    method === "getChatMember" ||
+    method === "getChatMemberCount";
+  recordTelegramApiCall(!isReadMethod);
+  const startedAt = Date.now();
+  try {
+    const res = await fetch(`${baseUrl}/bot${token}/${method}`, {
+      method: payload ? "POST" : "GET",
+      headers: payload ? { "Content-Type": "application/json" } : undefined,
+      body: payload ? JSON.stringify(payload) : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Date.now() - startedAt;
+    const data = await res.json();
+    if (!data?.ok && data?.parameters?.retry_after) {
+      telegramFloodWaitUntil = Date.now() + Number(data.parameters.retry_after) * 1000;
+    }
+
+    if (!isReadMethod) {
+      const targetChat = payload?.chat_id !== undefined ? String(payload.chat_id) : undefined;
+      const isBroadcast = method === "sendMessage" || method === "sendPhoto" || method === "sendVideo" || method === "sendAudio" || method === "sendDocument";
+      const msgId = data?.result?.message_id;
+      const postUrl =
+        data?.ok && targetChat && msgId
+          ? targetChat.startsWith("@")
+            ? `https://t.me/${targetChat.replace("@", "")}/${msgId}`
+            : targetChat.startsWith("-100")
+            ? `https://t.me/c/${targetChat.replace("-100", "")}/${msgId}`
+            : undefined
+          : undefined;
+      const preview =
+        typeof payload?.text === "string"
+          ? formatTelegramPreviewText(payload.text, 140)
+          : method === "setWebhook"
+          ? `Webhook -> ${payload?.url || "cleared"}`
+          : method === "setMyCommands"
+          ? `Updated ${Array.isArray(payload?.commands) ? payload.commands.length : 0} bot commands`
+          : `${method} call`;
+
+      appendTelegramWebhookLog({
+        direction: "outbound",
+        source: "bot_api",
+        eventType: isBroadcast ? "broadcast_message" : "bot_api_call",
+        method,
+        status: data?.ok ? "delivered" : "failed",
+        chatId: targetChat,
+        messagePreview: preview,
+        latencyMs,
+        httpStatus: res.status || (data?.ok ? 200 : Number(data?.error_code || 400)),
+        error: data?.ok ? undefined : String(data?.description || `Telegram ${method} failed`),
+        postUrl,
+      });
+    }
+
+    return data;
+  } catch (err: any) {
+    if (!isReadMethod) {
+      const targetChat = payload?.chat_id !== undefined ? String(payload.chat_id) : undefined;
+      const isBroadcast = method === "sendMessage" || method === "sendPhoto" || method === "sendVideo" || method === "sendAudio" || method === "sendDocument";
+      appendTelegramWebhookLog({
+        direction: "outbound",
+        source: "bot_api",
+        eventType: isBroadcast ? "broadcast_message" : "bot_api_call",
+        method,
+        status: "failed",
+        chatId: targetChat,
+        messagePreview:
+          typeof payload?.text === "string" ? formatTelegramPreviewText(payload.text, 140) : `${method} call`,
+        latencyMs: Date.now() - startedAt,
+        httpStatus: 500,
+        error: err?.message || "Network or timeout error",
+      });
+    }
+    throw err;
   }
-  return data;
 }
 
 // GET /api/bot/overview (Aggregated Bot All Control Dashboard snapshot)
@@ -8727,7 +8999,10 @@ app.get("/api/bot/overview", async (req, res) => {
   while (telegramApiLog.length > 0 && telegramApiLog[0] < now - 60000) {
     telegramApiLog.shift();
   }
-  const requestsLastMinute = telegramApiLog.length;
+  while (telegramBroadcastLog.length > 0 && telegramBroadcastLog[0] < now - 60000) {
+    telegramBroadcastLog.shift();
+  }
+  const requestsLastMinute = telegramBroadcastLog.length;
   const requestsLastSecond = telegramApiLog.filter((t) => t > now - 1000).length;
   const floodWaitSeconds = Math.max(0, Math.ceil((telegramFloodWaitUntil - now) / 1000));
 
@@ -8821,6 +9096,7 @@ app.get("/api/bot/overview", async (req, res) => {
     intervalMinutes: w.intervalMinutes,
     autoDownload: w.autoDownload,
     autoPostTelegram: w.autoPostTelegram,
+    quality: normalizeAutoDomainQuality(w.quality, w.autoPostTelegram !== false ? "360p" : "best"),
     oneVideoOneUpload: w.oneVideoOneUpload !== false,
     totalDiscovered: w.totalDiscovered || 0,
     totalDownloaded: w.totalDownloaded || 0,
@@ -8852,6 +9128,7 @@ app.get("/api/bot/overview", async (req, res) => {
       maxUploadGb: cfg.maxUploadGb || 10,
       uploadDeliveryMode: cfg.uploadDeliveryMode || "smart_10gb",
       localApiServerUrl: cfg.localApiServerUrl || "",
+      autoUploadQuality: normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p"),
     },
     botProfile: botProfile || { username: cfg.botUsername || "black_world722_bot", firstName: "FluxLoad Bot" },
     webhookInfo,
@@ -8879,6 +9156,7 @@ app.get("/api/bot/overview", async (req, res) => {
       handledCount: botCommandListenerState.handledCount,
       lastError: botCommandListenerState.lastError,
     },
+    webhookLogsSummary: computeWebhookLogMetrics(getTelegramWebhookLogs()),
     error: errorMsg,
     serverTime: new Date().toISOString(),
   });
@@ -9151,7 +9429,8 @@ app.post("/api/bot/post-url", (req, res) => {
     return safeJson(res, 400, { error: "Telegram bot token must be configured first." });
   }
 
-  const { url, quality = "best", format = "mp4", caption, targetChats } = req.body || {};
+  const defaultBotQual = normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p");
+  const { url, quality = defaultBotQual, format = "mp4", caption, targetChats } = req.body || {};
   if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url.trim())) {
     return safeJson(res, 400, { error: "Please enter a valid http:// or https:// video URL." });
   }
@@ -9165,7 +9444,7 @@ app.post("/api/bot/post-url", (req, res) => {
     taskId,
     cleanUrl,
     isAudio ? "audio" : "video",
-    quality || "best",
+    normalizeAutoDomainQuality(quality, defaultBotQual),
     format || "mp4",
     caption ? String(caption).trim().slice(0, 140) : undefined,
     true
@@ -9342,6 +9621,18 @@ app.post("/api/bot/post-file", upload.single("file"), async (req, res) => {
             durationSeconds: Math.round((Date.now() - startMs) / 1000),
             status: "completed",
           });
+          appendTelegramWebhookLog({
+            direction: "outbound",
+            source: "bot_api",
+            eventType: "media_upload",
+            method,
+            status: "delivered",
+            chatId,
+            messagePreview: `${uploadedFile.originalname} (${formattedSize})`,
+            latencyMs: Date.now() - startMs,
+            httpStatus: 200,
+            postUrl,
+          });
         } else {
           const errDesc = sendData.description || `Telegram ${method} failed`;
           results.push({ targetChat: chatId, channelTitle, success: false, error: errDesc });
@@ -9358,9 +9649,33 @@ app.post("/api/bot/post-file", upload.single("file"), async (req, res) => {
             status: "failed",
             error: errDesc,
           });
+          appendTelegramWebhookLog({
+            direction: "outbound",
+            source: "bot_api",
+            eventType: "media_upload",
+            method,
+            status: "failed",
+            chatId,
+            messagePreview: `${uploadedFile.originalname} (${formattedSize})`,
+            latencyMs: Date.now() - startMs,
+            httpStatus: Number(sendData?.error_code || 400),
+            error: errDesc,
+          });
         }
       } catch (err: any) {
         results.push({ targetChat: chatId, channelTitle, success: false, error: err.message });
+        appendTelegramWebhookLog({
+          direction: "outbound",
+          source: "bot_api",
+          eventType: "media_upload",
+          method,
+          status: "failed",
+          chatId,
+          messagePreview: `${uploadedFile.originalname} (${formattedSize})`,
+          latencyMs: Date.now() - startMs,
+          httpStatus: 500,
+          error: err.message,
+        });
       }
     }
 
@@ -9398,6 +9713,7 @@ app.post("/api/bot/master-switch", async (req, res) => {
     maxUploadGb,
     uploadDeliveryMode,
     localApiServerUrl,
+    autoUploadQuality,
   } = req.body || {};
 
   if (botPaused !== undefined) cfg.botPaused = Boolean(botPaused);
@@ -9408,11 +9724,23 @@ app.post("/api/bot/master-switch", async (req, res) => {
     cfg.uploadDeliveryMode = uploadDeliveryMode;
   }
   if (localApiServerUrl !== undefined) cfg.localApiServerUrl = String(localApiServerUrl).trim();
+  if (autoUploadQuality !== undefined) {
+    cfg.autoUploadQuality = normalizeAutoDomainQuality(autoUploadQuality, "360p");
+  }
 
   if (botCommandsPollingEnabled !== undefined) {
     const enablePoll = Boolean(botCommandsPollingEnabled);
-    cfg.botCommandsPollingEnabled = enablePoll;
     if (enablePoll) {
+      try {
+        const meCheck = await telegramBotApiCall(cfg.botToken, "getMe", undefined, cfg.localApiServerUrl, 4500);
+        if (!meCheck?.ok) {
+          return safeJson(res, 400, {
+            error: `Cannot start bot command listener: ${meCheck?.description || "Unauthorized bot token"}. Update a valid @BotFather token first.`,
+          });
+        }
+      } catch (err: any) {
+        return safeJson(res, 400, { error: `Telegram gateway check failed: ${err.message}` });
+      }
       botCommandListenerState.lastError = null;
       // Clear any active webhook if enabling getUpdates polling so Telegram doesn't return 409 Conflict
       try {
@@ -9422,7 +9750,10 @@ app.post("/api/bot/master-switch", async (req, res) => {
           cfg.webhookUrl = "";
         }
       } catch {}
+    } else {
+      botCommandListenerState.running = false;
     }
+    cfg.botCommandsPollingEnabled = enablePoll;
   }
 
   writeTelegramConfig(cfg);
@@ -9435,6 +9766,7 @@ app.post("/api/bot/master-switch", async (req, res) => {
     maxUploadGb: cfg.maxUploadGb || 10,
     uploadDeliveryMode: cfg.uploadDeliveryMode || "smart_10gb",
     localApiServerUrl: cfg.localApiServerUrl || "",
+    autoUploadQuality: normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p"),
     message: cfg.botPaused
       ? "Master Bot Paused — স্বয়ংক্রিয় টেলিগ্রাম আপলোড এবং অটো-ডোমেইন ডাউনলোড সাময়িকভাবে বন্ধ।"
       : "Bot settings updated & active.",
@@ -9661,17 +9993,45 @@ app.post("/api/bot/webhook", async (req, res) => {
 // Incoming Telegram Webhook Update Receiver (used when bot is hosted in 24/7 Cloud Webhook mode)
 const handleIncomingWebhookUpdate = async (req: express.Request, res: express.Response) => {
   const cfg = getSavedTelegramConfig();
+  const update = req.body;
+  const summary = summarizeIncomingTelegramUpdate(update);
+
   if (cfg.webhookSecretToken) {
     const headerSecret = String(req.headers["x-telegram-bot-api-secret-token"] || "");
     if (headerSecret !== cfg.webhookSecretToken) {
+      appendTelegramWebhookLog({
+        direction: "incoming",
+        source: "webhook",
+        eventType: "webhook_message",
+        method: summary.method,
+        status: "rejected",
+        chatId: summary.chatId,
+        senderLabel: summary.senderLabel,
+        messagePreview: summary.messagePreview,
+        httpStatus: 401,
+        updateId: summary.updateId,
+        error: "Invalid webhook secret token header.",
+      });
       return safeJson(res, 401, { error: "Invalid webhook secret token." });
     }
   }
 
-  const update = req.body;
   botCommandListenerState.webhookUpdatesReceived++;
   botCommandListenerState.lastWebhookAt = new Date().toISOString();
   botCommandListenerState.lastError = null;
+
+  appendTelegramWebhookLog({
+    direction: "incoming",
+    source: "webhook",
+    eventType: "webhook_message",
+    method: summary.method,
+    status: "processed",
+    chatId: summary.chatId,
+    senderLabel: summary.senderLabel,
+    messagePreview: summary.messagePreview,
+    httpStatus: 200,
+    updateId: summary.updateId,
+  });
 
   // Respond 200 immediately so Telegram doesn't time out during video downloads
   safeJson(res, 200, { ok: true });
@@ -9684,6 +10044,85 @@ const handleIncomingWebhookUpdate = async (req: express.Request, res: express.Re
 };
 app.post("/api/bot/webhook/receive", handleIncomingWebhookUpdate);
 app.post("/api/telegram/webhook", handleIncomingWebhookUpdate);
+
+// GET /api/bot/webhook-logs (Real-time incoming Telegram webhook/polling messages & outbound Bot API broadcast logs)
+app.get("/api/bot/webhook-logs", (req, res) => {
+  const allLogs = getTelegramWebhookLogs();
+  const direction = (req.query.direction as "all" | "incoming" | "outbound") || "all";
+  const status = (req.query.status as "all" | "success" | "failed") || "all";
+  const search = typeof req.query.search === "string" ? req.query.search : "";
+  const limit = Math.min(Math.max(parseInt(String(req.query.limit || "100"), 10) || 100, 1), 250);
+
+  const metrics = computeWebhookLogMetrics(allLogs);
+  const filtered = filterWebhookLogs(allLogs, { direction, status, search }).slice(0, limit);
+
+  return safeJson(res, 200, {
+    success: true,
+    metrics,
+    logs: filtered,
+    totalStored: allLogs.length,
+    listenerState: {
+      webhookUpdatesReceived: botCommandListenerState.webhookUpdatesReceived,
+      lastWebhookAt: botCommandListenerState.lastWebhookAt,
+      lastPollAt: botCommandListenerState.lastPollAt,
+      lastCommandAt: botCommandListenerState.lastCommandAt,
+      handledCount: botCommandListenerState.handledCount,
+      lastError: botCommandListenerState.lastError,
+      pollingRunning: botCommandListenerState.running,
+    },
+    serverTime: new Date().toISOString(),
+  });
+});
+
+// DELETE /api/bot/webhook-logs (Clear stored webhook & Bot API stream logs)
+app.delete("/api/bot/webhook-logs", (_req, res) => {
+  saveTelegramWebhookLogs([]);
+  return safeJson(res, 200, { success: true, message: "Webhook & Bot API logs cleared." });
+});
+
+// POST /api/bot/webhook/test-incoming (Dispatch a local test update through the real webhook receiver pipeline)
+app.post("/api/bot/webhook/test-incoming", async (req, res) => {
+  const cfg = getSavedTelegramConfig();
+  const rawText = typeof req.body?.text === "string" && req.body.text.trim() ? req.body.text.trim() : "/status";
+  const fakeUpdate = {
+    update_id: Math.floor(Date.now() / 1000),
+    message: {
+      message_id: Math.floor(Math.random() * 10000),
+      date: Math.floor(Date.now() / 1000),
+      chat: { id: 0, type: "private", username: "webhook_probe" },
+      from: { id: 0, is_bot: false, first_name: "Webhook Probe", username: "webhook_probe" },
+      text: rawText,
+    },
+  };
+
+  const summary = summarizeIncomingTelegramUpdate(fakeUpdate);
+  botCommandListenerState.webhookUpdatesReceived++;
+  botCommandListenerState.lastWebhookAt = new Date().toISOString();
+
+  appendTelegramWebhookLog({
+    direction: "incoming",
+    source: "webhook",
+    eventType: "webhook_message",
+    method: summary.method,
+    status: "processed",
+    chatId: summary.chatId,
+    senderLabel: summary.senderLabel,
+    messagePreview: summary.messagePreview,
+    httpStatus: 200,
+    updateId: summary.updateId,
+  });
+
+  // Execute command handler (will also attempt outbound reply via telegramBotApiCall if token configured)
+  await processTelegramBotUpdate(fakeUpdate, cfg).catch(() => {});
+
+  const allLogs = getTelegramWebhookLogs();
+  return safeJson(res, 200, {
+    success: true,
+    metrics: computeWebhookLogMetrics(allLogs),
+    logs: allLogs.slice(0, 50),
+    message: `Processed incoming webhook probe (${summary.method}).`,
+  });
+});
 
 // GET /api/bot/hosting (Runtime hosting status, server uptime, webhook URLs & deployment info)
 app.get("/api/bot/hosting", async (req, res) => {
@@ -9752,6 +10191,14 @@ app.post("/api/bot/hosting/mode", async (req, res) => {
     }
 
     if (mode === "polling") {
+      // Verify bot token first so we don't activate a broken 401 polling loop
+      const meCheck = await telegramBotApiCall(cfg.botToken, "getMe", undefined, cfg.localApiServerUrl, 5000);
+      if (!meCheck?.ok) {
+        return safeJson(res, 400, {
+          error: `Telegram rejected the saved bot token (${meCheck?.description || "Unauthorized"}). Update a valid @BotFather token under Controls & Profile first.`,
+        });
+      }
+
       // Clear webhook so Telegram doesn't return 409 Conflict during getUpdates
       try {
         await telegramBotApiCall(
@@ -9989,6 +10436,13 @@ app.post("/api/bot/queue-action", (req, res) => {
 
   if (action === "cancel") {
     task.status = "cancelled";
+    task.telegramUploading = false;
+    if (task.telegramStatus === "uploading" || task.telegramStatus === "queued") {
+      task.telegramStatus = "idle";
+      task.telegramError = "Upload cancelled by user.";
+    }
+    const tgIdx = telegramQueue.findIndex((q) => q.id === taskId || q.task.id === taskId);
+    if (tgIdx !== -1) telegramQueue.splice(tgIdx, 1);
     if (task.process) {
       try {
         if (typeof task.process === "object" && "kill" in task.process) {
@@ -10038,6 +10492,412 @@ app.post("/api/bot/queue-action", (req, res) => {
   return safeJson(res, 400, { error: `Unknown queue action: ${action}` });
 });
 
+// POST /api/bot/auto-upload-test (Full end-to-end Telegram Auto-Upload Diagnostics & Live 360p Video Test)
+app.post("/api/bot/auto-upload-test", async (req, res) => {
+  const cfg = getSavedTelegramConfig();
+  const mode = (req.body?.mode as "diagnostic" | "live_video" | "live_message") || "diagnostic";
+  const requestedQuality = normalizeAutoDomainQuality(
+    req.body?.quality || cfg.autoUploadQuality,
+    "360p"
+  );
+  const targetChatsInput = Array.isArray(req.body?.targetChats)
+    ? req.body.targetChats.map((c: unknown) => sanitizeTelegramChatId(String(c))).filter(Boolean)
+    : [];
+
+  const now = Date.now();
+  const floodWaitSeconds = Math.max(0, Math.ceil((telegramFloodWaitUntil - now) / 1000));
+  const channels =
+    cfg.channels && cfg.channels.length > 0
+      ? cfg.channels
+      : [{ chatId: "@FluxLoad", channelTitle: "FluxLoad (Official)", enabled: true }];
+  const enabledChannels = channels.filter((c) => c.enabled !== false);
+  const selectedTargets =
+    targetChatsInput.length > 0
+      ? enabledChannels.filter((c) =>
+          targetChatsInput.some((t) => t.toLowerCase() === c.chatId.toLowerCase())
+        )
+      : enabledChannels;
+  const effectiveChannelTargets =
+    selectedTargets.length > 0
+      ? selectedTargets
+      : targetChatsInput.map((id) => ({ chatId: id, channelTitle: id, enabled: true }));
+
+  const watchers = getDomainWatchers();
+  const activeWatcherCount = watchers.filter((w) => w.status === "active").length;
+
+  // 1. Probe local ffmpeg and yt-dlp toolchain readiness asynchronously
+  const [ffmpegCheck, ytDlpCheck] = await Promise.all([
+    runExecAsync("ffmpeg -version", 3500),
+    runExecAsync(`${resolvedYtDlpPath} --version`, 3500),
+  ]);
+  const ffmpegReady =
+    ffmpegCheck || fs.existsSync("/usr/bin/ffmpeg") || fs.existsSync("/usr/local/bin/ffmpeg");
+  const ytDlpReady = ytDlpCheck;
+
+  // 2. Check Bot Gateway Auth
+  let pingMs = 0;
+  let botAuthOk = false;
+  let botAuthError: string | null = null;
+  let botId: number | null = null;
+  let botUsername = cfg.botUsername || "black_world722_bot";
+
+  if (!cfg.botToken) {
+    botAuthError = "Telegram Bot Token not configured.";
+  } else {
+    const startMs = Date.now();
+    try {
+      const meData = await telegramBotApiCall(cfg.botToken, "getMe", undefined, cfg.localApiServerUrl, 6000);
+      pingMs = Math.max(1, Date.now() - startMs);
+      if (meData?.ok && meData.result) {
+        botAuthOk = true;
+        botId = Number(meData.result.id || 0) || null;
+        if (meData.result.username) botUsername = meData.result.username;
+      } else {
+        botAuthError = meData?.description || "Bot authentication failed (Unauthorized).";
+      }
+    } catch (err: any) {
+      pingMs = Math.max(1, Date.now() - startMs);
+      botAuthError = err?.message || "Telegram API gateway unreachable.";
+    }
+  }
+
+  // 3. Check Channel Permissions when bot auth passes
+  const channelChecks: Array<{
+    chatId: string;
+    channelTitle: string;
+    reachable: boolean;
+    isAdministrator: boolean;
+    canPostMessages: boolean;
+    error?: string;
+  }> = [];
+
+  if (botAuthOk && cfg.botToken) {
+    for (const ch of effectiveChannelTargets) {
+      const chToken = (ch as TelegramChannelEntry).botToken || cfg.botToken;
+      try {
+        const [chatData, memberData] = await Promise.all([
+          telegramBotApiCall(chToken, "getChat", { chat_id: ch.chatId }, cfg.localApiServerUrl, 4500),
+          botId
+            ? telegramBotApiCall(chToken, "getChatMember", { chat_id: ch.chatId, user_id: botId }, cfg.localApiServerUrl, 4500)
+            : Promise.resolve({ ok: false }),
+        ]);
+        const resolvedTitle = chatData?.ok
+          ? chatData.result?.title || chatData.result?.username || ch.channelTitle || ch.chatId
+          : ch.channelTitle || ch.chatId;
+        const m = memberData?.ok ? memberData.result : null;
+        const isAdmin = Boolean(m && (m.status === "administrator" || m.status === "creator"));
+        const canPost = Boolean(
+          m && (m.status === "creator" || (isAdmin && m.can_post_messages !== false))
+        );
+        channelChecks.push({
+          chatId: ch.chatId,
+          channelTitle: resolvedTitle,
+          reachable: Boolean(chatData?.ok),
+          isAdministrator: isAdmin,
+          canPostMessages: canPost,
+          error: !chatData?.ok
+            ? chatData?.description
+            : !memberData?.ok
+            ? memberData?.description || "Bot is not an admin in this channel"
+            : !canPost
+            ? "Bot lacks Post Messages permission"
+            : undefined,
+        });
+      } catch (err: any) {
+        channelChecks.push({
+          chatId: ch.chatId,
+          channelTitle: ch.channelTitle || ch.chatId,
+          reachable: false,
+          isAdministrator: false,
+          canPostMessages: false,
+          error: err?.message || "Channel probe failed",
+        });
+      }
+    }
+  }
+
+  const postableCount = botAuthOk
+    ? channelChecks.filter((c) => c.canPostMessages).length
+    : null;
+
+  const readiness = evaluateAutoUploadSystemReadiness({
+    hasToken: Boolean(cfg.botToken),
+    botAuthOk,
+    botAuthError,
+    botPaused: Boolean(cfg.botPaused),
+    autoSend: cfg.autoSend !== false,
+    uploadDeliveryMode: cfg.uploadDeliveryMode || "smart_10gb",
+    localApiServerUrl: cfg.localApiServerUrl,
+    ffmpegReady,
+    ytDlpReady,
+    enabledChannelCount: effectiveChannelTargets.length,
+    postableChannelCount: postableCount,
+    activeWatcherCount,
+    floodWaitSeconds,
+  });
+
+  let liveTest: {
+    executed: boolean;
+    type: "live_video" | "live_message";
+    success: boolean;
+    taskId?: string;
+    quality?: string;
+    formattedSize?: string;
+    totalTargets: number;
+    successCount: number;
+    failedCount: number;
+    channelPostUrls: string[];
+    results: Array<{
+      targetChat: string;
+      channelTitle?: string;
+      success: boolean;
+      channelPostUrl?: string;
+      error?: string;
+    }>;
+    message: string;
+  } | null = null;
+
+  const targetIds = effectiveChannelTargets.map((c) => c.chatId);
+
+  if (mode === "live_video") {
+    if (!botAuthOk) {
+      liveTest = {
+        executed: false,
+        type: "live_video",
+        success: false,
+        quality: requestedQuality,
+        totalTargets: targetIds.length,
+        successCount: 0,
+        failedCount: targetIds.length,
+        channelPostUrls: [],
+        results: targetIds.map((chatId) => ({
+          targetChat: chatId,
+          success: false,
+          error: botAuthError || "Unauthorized bot token",
+        })),
+        message: `Live 360p test blocked: ${botAuthError || "Bot authentication failed."}`,
+      };
+    } else if (!ffmpegReady) {
+      liveTest = {
+        executed: false,
+        type: "live_video",
+        success: false,
+        quality: requestedQuality,
+        totalTargets: targetIds.length,
+        successCount: 0,
+        failedCount: targetIds.length,
+        channelPostUrls: [],
+        results: [],
+        message: "Live 360p video test blocked: ffmpeg is required to synthesize the MP4 test clip.",
+      };
+    } else if (targetIds.length === 0) {
+      liveTest = {
+        executed: false,
+        type: "live_video",
+        success: false,
+        quality: requestedQuality,
+        totalTargets: 0,
+        successCount: 0,
+        failedCount: 0,
+        channelPostUrls: [],
+        results: [],
+        message: "Live 360p video test blocked: no enabled Telegram channels selected.",
+      };
+    } else {
+      const testTaskId = `autoupload_test_${Date.now()}`;
+      const testFilename = `fluxload_autoupload_test_${requestedQuality}_${Date.now()}.mp4`;
+      const testFilePath = path.join(TEMP_DIR, testFilename);
+      const resolution =
+        requestedQuality === "1080p"
+          ? "1920x1080"
+          : requestedQuality === "720p"
+          ? "1280x720"
+          : requestedQuality === "480p"
+          ? "854x480"
+          : "640x360";
+
+      try {
+        if (!fs.existsSync(TEMP_DIR)) {
+          fs.mkdirSync(TEMP_DIR, { recursive: true });
+        }
+        const genCmd = `ffmpeg -y -f lavfi -i color=c=0x0f172a:s=${resolution}:d=2 -f lavfi -i anullsrc=r=44100:cl=stereo -t 2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -b:a 64k -movflags +faststart "${testFilePath}"`;
+        const okClip = await runExecAsync(genCmd, 15000);
+        if (!okClip || !fs.existsSync(testFilePath)) {
+          throw new Error("Failed to generate local 360p MP4 test clip via ffmpeg.");
+        }
+
+        const fileBytes = fs.statSync(testFilePath).size;
+        const formattedSize = `${(fileBytes / 1024).toFixed(1)} KB`;
+        const testTask: ActiveTask = {
+          id: testTaskId,
+          url: "internal://auto-upload-test",
+          title: `FluxLoad Auto-Upload Test (${requestedQuality.toUpperCase()})`,
+          type: "video",
+          filename: testFilename,
+          filepath: testFilePath,
+          status: "completed",
+          progress: 100,
+          speed: "Internal Test",
+          downloadedSize: formattedSize,
+          totalSize: formattedSize,
+          eta: "0s",
+          format: "mp4",
+          quality: requestedQuality,
+        };
+        (testTask as any).forceTelegramBroadcast = true;
+        activeTasks.set(testTaskId, testTask);
+
+        const caption = `Auto-Upload System Test Clip (${requestedQuality.toUpperCase()}) — @${botUsername}`;
+        const broadcastRes = await enqueueTelegramUpload(testTask, testFilePath, caption, targetIds);
+        liveTest = {
+          executed: true,
+          type: "live_video",
+          success: broadcastRes.success,
+          taskId: testTaskId,
+          quality: requestedQuality,
+          formattedSize: broadcastRes.formattedSize || formattedSize,
+          totalTargets: broadcastRes.totalTargets,
+          successCount: broadcastRes.successCount,
+          failedCount: broadcastRes.failedCount,
+          channelPostUrls: broadcastRes.channelPostUrls || [],
+          results: broadcastRes.results || [],
+          message: broadcastRes.message,
+        };
+      } catch (err: any) {
+        liveTest = {
+          executed: false,
+          type: "live_video",
+          success: false,
+          taskId: testTaskId,
+          quality: requestedQuality,
+          totalTargets: targetIds.length,
+          successCount: 0,
+          failedCount: targetIds.length,
+          channelPostUrls: [],
+          results: [],
+          message: err?.message || "Failed executing live 360p upload pipeline test.",
+        };
+      } finally {
+        try {
+          if (fs.existsSync(testFilePath)) fs.unlinkSync(testFilePath);
+        } catch {}
+      }
+    }
+  } else if (mode === "live_message") {
+    if (!botAuthOk) {
+      liveTest = {
+        executed: false,
+        type: "live_message",
+        success: false,
+        totalTargets: targetIds.length,
+        successCount: 0,
+        failedCount: targetIds.length,
+        channelPostUrls: [],
+        results: targetIds.map((chatId) => ({
+          targetChat: chatId,
+          success: false,
+          error: botAuthError || "Unauthorized bot token",
+        })),
+        message: `Live message test blocked: ${botAuthError || "Bot authentication failed."}`,
+      };
+    } else {
+      const msgResults: Array<{
+        targetChat: string;
+        channelTitle?: string;
+        success: boolean;
+        channelPostUrl?: string;
+        error?: string;
+      }> = [];
+      for (const ch of effectiveChannelTargets) {
+        const token = (ch as TelegramChannelEntry).botToken || cfg.botToken;
+        try {
+          const sendRes = await telegramBotApiCall(
+            token,
+            "sendMessage",
+            {
+              chat_id: ch.chatId,
+              text:
+                `<b>FluxLoad Auto-Upload Diagnostic</b>\n` +
+                `Bot: @${botUsername}\n` +
+                `Default Auto-Upload Quality: <b>${requestedQuality.toUpperCase()}</b>\n` +
+                `Delivery Mode: <code>${cfg.uploadDeliveryMode || "smart_10gb"}</code>`,
+              parse_mode: "HTML",
+              disable_web_page_preview: true,
+            },
+            cfg.localApiServerUrl,
+            6000
+          );
+          if (sendRes?.ok) {
+            const msgId = sendRes.result?.message_id;
+            const postUrl =
+              ch.chatId.startsWith("@") && msgId
+                ? `https://t.me/${ch.chatId.replace("@", "")}/${msgId}`
+                : msgId
+                ? `https://t.me/c/${ch.chatId.replace("-100", "")}/${msgId}`
+                : undefined;
+            msgResults.push({
+              targetChat: ch.chatId,
+              channelTitle: ch.channelTitle,
+              success: true,
+              channelPostUrl: postUrl,
+            });
+          } else {
+            msgResults.push({
+              targetChat: ch.chatId,
+              channelTitle: ch.channelTitle,
+              success: false,
+              error: sendRes?.description || "sendMessage failed",
+            });
+          }
+        } catch (err: any) {
+          msgResults.push({
+            targetChat: ch.chatId,
+            channelTitle: ch.channelTitle,
+            success: false,
+            error: err?.message || "Network error",
+          });
+        }
+      }
+      const okCount = msgResults.filter((r) => r.success).length;
+      liveTest = {
+        executed: true,
+        type: "live_message",
+        success: okCount > 0,
+        totalTargets: msgResults.length,
+        successCount: okCount,
+        failedCount: msgResults.length - okCount,
+        channelPostUrls: msgResults.map((r) => r.channelPostUrl).filter(Boolean) as string[],
+        results: msgResults,
+        message:
+          okCount > 0
+            ? `Broadcast test delivered to ${okCount}/${msgResults.length} channel(s).`
+            : msgResults[0]?.error || "Channel broadcast test failed.",
+      };
+    }
+  }
+
+  return safeJson(res, 200, {
+    success: true,
+    mode,
+    testedAt: new Date().toISOString(),
+    pingMs,
+    botUsername,
+    readiness,
+    environment: {
+      ffmpegReady,
+      ytDlpReady,
+      deliveryMode: cfg.uploadDeliveryMode || "smart_10gb",
+      autoUploadQuality: normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p"),
+      botPaused: Boolean(cfg.botPaused),
+      autoSend: cfg.autoSend !== false,
+      activeQueueCount: telegramQueue.length,
+      activeWatcherCount,
+    },
+    channelChecks,
+    liveTest,
+  });
+});
+
 async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
   const msg = upd?.message;
   const chatId = msg?.chat?.id;
@@ -10059,6 +10919,7 @@ async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
   botCommandListenerState.lastCommandAt = new Date().toISOString();
   botCommandListenerState.handledCount++;
 
+  const defaultBotQuality = normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p");
   const lower = text.toLowerCase();
   if (lower.startsWith("/start") || lower.startsWith("/help")) {
     await reply(
@@ -10066,10 +10927,12 @@ async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
       `Available commands:\n` +
       `/status - View active queue, watchers, and bot state\n` +
       `/channels - List configured broadcast channels\n` +
-      `/post &lt;url&gt; - Download a video URL and post to channels\n` +
-      `/pause - Pause automatic Telegram posting & watchers\n` +
+      `/post &lt;url&gt; - Download (${defaultBotQuality}) &amp; auto-post to channels\n` +
+      `/post 360p &lt;url&gt; - Specify quality (360p, 480p, 720p, 1080p, best)\n` +
+      `/auto on|off - Toggle auto-post for completed downloads\n` +
+      `/pause - Pause automatic Telegram posting &amp; watchers\n` +
       `/resume - Resume automatic Telegram posting\n` +
-      `Or send any video URL directly to download and auto-post.`
+      `Or send any video URL directly to download (${defaultBotQuality}) and auto-post.`
     );
   } else if (lower.startsWith("/status")) {
     const latestCfg = getSavedTelegramConfig();
@@ -10080,13 +10943,29 @@ async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
       `<b>FluxLoad System Status</b>\n` +
       `Bot State: <b>${latestCfg.botPaused ? "PAUSED" : "ACTIVE"}</b>\n` +
       `Hosting Mode: <b>${latestCfg.webhookUrl ? "Webhook" : latestCfg.botCommandsPollingEnabled ? "Polling" : "Standby"}</b>\n` +
-      `Auto-Post: <b>${latestCfg.autoSend !== false ? "ON" : "OFF"}</b>\n` +
+      `Auto-Post: <b>${latestCfg.autoSend !== false ? "ON" : "OFF"}</b> (Quality: <b>${normalizeAutoDomainQuality(latestCfg.autoUploadQuality, "360p")}</b>)\n` +
       `Active Downloads: <b>${activeCount}</b> | Telegram Queue: <b>${telegramQueue.length}</b>\n` +
       `Domain Watchers: <b>${activeWatchers}/${watchers.length} active</b>`
     );
   } else if (lower.startsWith("/channels")) {
     const list = (cfg.channels || []).map((c, idx) => `${idx + 1}. ${c.chatId} (${c.enabled !== false ? "ON" : "OFF"})`).join("\n");
     await reply(`<b>Configured Channels</b>\n${list || "@FluxLoad"}`);
+  } else if (lower.startsWith("/auto")) {
+    const latestCfg = getSavedTelegramConfig();
+    if (/\boff\b|\bfalse\b|\b0\b/.test(lower)) {
+      latestCfg.autoSend = false;
+      writeTelegramConfig(latestCfg);
+      await reply(`<b>Auto-Post Disabled.</b> Completed downloads will stay local unless manually posted.`);
+    } else if (/\bon\b|\btrue\b|\b1\b/.test(lower)) {
+      latestCfg.autoSend = true;
+      writeTelegramConfig(latestCfg);
+      await reply(`<b>Auto-Post Enabled.</b> Default quality: <b>${normalizeAutoDomainQuality(latestCfg.autoUploadQuality, "360p")}</b>.`);
+    } else {
+      await reply(
+        `Auto-Post is currently <b>${latestCfg.autoSend !== false ? "ON" : "OFF"}</b> ` +
+        `(Default quality: <b>${normalizeAutoDomainQuality(latestCfg.autoUploadQuality, "360p")}</b>). Use <code>/auto on</code> or <code>/auto off</code>.`
+      );
+    }
   } else if (lower.startsWith("/pause")) {
     const latestCfg = getSavedTelegramConfig();
     latestCfg.botPaused = true;
@@ -10097,16 +10976,29 @@ async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
     latestCfg.botPaused = false;
     writeTelegramConfig(latestCfg);
     await reply(`<b>Bot Resumed.</b> Automatic downloads and Telegram channel broadcasts are active.`);
-  } else if (lower.startsWith("/post ") || /^https?:\/\/\S+/i.test(text)) {
-    const urlMatch = text.match(/https?:\/\/\S+/i);
-    if (urlMatch) {
-      const targetUrl = urlMatch[0];
+  } else {
+    const parsedCmd = parseBotUploadCommand(text, defaultBotQuality);
+    if (parsedCmd.matched && parsedCmd.url) {
       const taskId = `tgcmd_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const task = executeDownloadTask(taskId, targetUrl, "video", "best", "mp4", undefined, true);
+      const task = executeDownloadTask(
+        taskId,
+        parsedCmd.url,
+        "video",
+        parsedCmd.quality,
+        "mp4",
+        undefined,
+        true,
+        { forceTelegramBroadcast: true }
+      );
       (task as any).forceTelegramBroadcast = true;
-      await reply(`Started download & bot post task <code>${taskId}</code>. Publishing to channels when ready.`);
-    } else if (lower.startsWith("/post")) {
-      await reply(`Send a video URL after /post, e.g. <code>/post https://example.com/video</code>`);
+      if (parsedCmd.caption) {
+        (task as any).customTelegramCaption = parsedCmd.caption;
+      }
+      await reply(
+        `Started download (<b>${parsedCmd.quality.toUpperCase()}</b>) &amp; bot auto-post task <code>${taskId}</code>. Publishing to channels when ready.`
+      );
+    } else if (parsedCmd.matched && parsedCmd.missingUrl) {
+      await reply(`Send a video URL after /post, e.g. <code>/post 360p https://example.com/video</code>`);
     }
   }
 }
@@ -10141,8 +11033,15 @@ setInterval(async () => {
     if (!resData.ok) {
       const desc = String(resData.description || "getUpdates failed");
       botCommandListenerState.lastError = desc;
-      // 409 Conflict means another instance or webhook is consuming updates -> stop safely
-      if (resData.error_code === 409 || desc.toLowerCase().includes("conflict")) {
+      const lowerDesc = desc.toLowerCase();
+      // Auto-stop polling on 409 Conflict or 401/404 invalid token to avoid hammering Telegram
+      if (
+        resData.error_code === 409 ||
+        resData.error_code === 401 ||
+        resData.error_code === 404 ||
+        lowerDesc.includes("conflict") ||
+        lowerDesc.includes("unauthorized")
+      ) {
         cfg.botCommandsPollingEnabled = false;
         writeTelegramConfig(cfg);
         botCommandListenerState.running = false;
@@ -10156,6 +11055,19 @@ setInterval(async () => {
       if (typeof upd.update_id === "number") {
         botCommandListenerState.lastOffset = Math.max(botCommandListenerState.lastOffset, upd.update_id + 1);
       }
+      const summary = summarizeIncomingTelegramUpdate(upd);
+      appendTelegramWebhookLog({
+        direction: "incoming",
+        source: "polling",
+        eventType: "polling_message",
+        method: summary.method,
+        status: "processed",
+        chatId: summary.chatId,
+        senderLabel: summary.senderLabel,
+        messagePreview: summary.messagePreview,
+        httpStatus: 200,
+        updateId: summary.updateId,
+      });
       await processTelegramBotUpdate(upd, cfg);
     }
   } catch (err: any) {

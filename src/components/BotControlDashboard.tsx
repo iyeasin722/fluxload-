@@ -50,6 +50,11 @@ import {
 import { apiFetch } from '../lib/apiConfig';
 import { TelegramConfig } from '../types';
 import { motion, animate, useReducedMotion } from 'motion/react';
+import {
+  formatTelegramPreviewText,
+  type TelegramWebhookLogEntry,
+  type WebhookLogMetrics,
+} from '../utils/webhookLogs';
 
 type BotTab = 'post' | 'hosting' | 'controls' | 'channels' | 'analytics' | 'broadcast' | 'queue' | 'gateway';
 
@@ -162,6 +167,7 @@ interface WatcherSummary {
   intervalMinutes: number;
   autoDownload: boolean;
   autoPostTelegram: boolean;
+  quality?: string;
   oneVideoOneUpload: boolean;
   totalDiscovered: number;
   totalDownloaded: number;
@@ -253,6 +259,7 @@ interface OverviewData {
     maxUploadGb: number;
     uploadDeliveryMode: 'smart_10gb' | 'direct_50mb' | 'local_2gb';
     localApiServerUrl: string;
+    autoUploadQuality?: string;
   };
   botProfile: {
     id?: number;
@@ -298,6 +305,7 @@ interface OverviewData {
     handledCount: number;
     lastError: string | null;
   };
+  webhookLogsSummary?: WebhookLogMetrics;
   error: string | null;
   serverTime: string;
 }
@@ -305,10 +313,64 @@ interface OverviewData {
 const DEFAULT_SLASH_COMMANDS = [
   { command: 'start', description: 'Show bot overview & available controls' },
   { command: 'status', description: 'Inspect live download queue and watcher status' },
+  { command: 'post', description: 'Download & auto-post video URL (e.g. /post 360p <url>)' },
+  { command: 'auto', description: 'Inspect or toggle automatic download upload' },
   { command: 'channels', description: 'List all configured Telegram broadcast channels' },
   { command: 'pause', description: 'Pause automatic posting and domain watchers' },
   { command: 'resume', description: 'Resume automatic posting and downloads' },
 ];
+
+interface AutoUploadPipelineStage {
+  id: 'auth' | 'automation' | 'toolchain' | 'channels';
+  title: string;
+  status: 'pass' | 'warn' | 'fail';
+  summary: string;
+  fixHint?: string;
+}
+
+interface AutoUploadTestReport {
+  mode: 'diagnostic' | 'live_video' | 'live_message';
+  testedAt: string;
+  pingMs: number;
+  botUsername: string;
+  readiness: {
+    overallStatus: 'ready' | 'degraded' | 'blocked';
+    canRunLiveTest: boolean;
+    stages: AutoUploadPipelineStage[];
+  };
+  environment: {
+    ffmpegReady: boolean;
+    ytDlpReady: boolean;
+    deliveryMode: string;
+    autoUploadQuality: string;
+    botPaused: boolean;
+    autoSend: boolean;
+    activeQueueCount: number;
+    activeWatcherCount: number;
+  };
+  channelChecks: Array<{
+    chatId: string;
+    channelTitle: string;
+    reachable: boolean;
+    isAdministrator: boolean;
+    canPostMessages: boolean;
+    error?: string;
+  }>;
+  liveTest: {
+    executed: boolean;
+    type: 'live_video' | 'live_message';
+    success: boolean;
+    taskId?: string;
+    quality?: string;
+    formattedSize?: string;
+    totalTargets: number;
+    successCount: number;
+    failedCount: number;
+    channelPostUrls: string[];
+    results: BotPostResultItem[];
+    message: string;
+  } | null;
+}
 
 interface AnimatedCounterProps {
   value: number;
@@ -528,7 +590,7 @@ export const BotControlDashboard: React.FC<BotControlDashboardProps> = ({
   // Bot to Post State
   const [postSourceMode, setPostSourceMode] = useState<'url' | 'file' | 'server'>('url');
   const [postUrl, setPostUrl] = useState('');
-  const [postQuality, setPostQuality] = useState<'best' | '1080p' | '720p' | '480p'>('best');
+  const [postQuality, setPostQuality] = useState<'best' | '1080p' | '720p' | '480p' | '360p'>('360p');
   const [postFormat, setPostFormat] = useState<'mp4' | 'mp3'>('mp4');
   const [postCaption, setPostCaption] = useState('');
   const [postSelectedChats, setPostSelectedChats] = useState<string[]>([]);
@@ -551,6 +613,22 @@ export const BotControlDashboard: React.FC<BotControlDashboardProps> = ({
   const [hostingBlueprint, setHostingBlueprint] = useState<'cloudrun' | 'vps' | 'localapi' | 'keepalive'>('cloudrun');
   const [hostingPingReport, setHostingPingReport] = useState<HostingPingReport | null>(null);
   const hostingBaseInitRef = useRef(false);
+
+  // Auto-Upload System & Pipeline Test State
+  const [autoUploadTestReport, setAutoUploadTestReport] = useState<AutoUploadTestReport | null>(null);
+  const [autoUploadTestQuality, setAutoUploadTestQuality] = useState<'360p' | '480p' | '720p' | '1080p' | 'best'>('360p');
+  const [autoUploadTestTargetChats, setAutoUploadTestTargetChats] = useState<string[]>([]);
+  const autoUploadQualityInitRef = useRef(false);
+
+  // Real-Time Telegram Webhook & Bot API Log Viewer State
+  const [webhookLogs, setWebhookLogs] = useState<TelegramWebhookLogEntry[]>([]);
+  const [webhookLogMetrics, setWebhookLogMetrics] = useState<WebhookLogMetrics | null>(null);
+  const [webhookLogsLoading, setWebhookLogsLoading] = useState(false);
+  const [webhookLogDirection, setWebhookLogDirection] = useState<'all' | 'incoming' | 'outbound'>('all');
+  const [webhookLogStatus, setWebhookLogStatus] = useState<'all' | 'success' | 'failed'>('all');
+  const [webhookLogSearch, setWebhookLogSearch] = useState('');
+  const [webhookLogLiveStream, setWebhookLogLiveStream] = useState(true);
+  const [webhookLogLastSyncedAt, setWebhookLogLastSyncedAt] = useState<string | null>(null);
 
   const loadHosting = useCallback(async () => {
     setHostingLoading(true);
@@ -629,6 +707,14 @@ export const BotControlDashboard: React.FC<BotControlDashboardProps> = ({
         }
         setLocalApiInput((prev) => (prev === '' && data.config.localApiServerUrl ? data.config.localApiServerUrl : prev));
         setPrimaryChatInput((prev) => (prev === '' && data.config.chatId ? data.config.chatId : prev));
+        if (!autoUploadQualityInitRef.current && data.config.autoUploadQuality) {
+          const normQ = (['360p', '480p', '720p', '1080p', 'best'].includes(data.config.autoUploadQuality)
+            ? data.config.autoUploadQuality
+            : '360p') as '360p' | '480p' | '720p' | '1080p' | 'best';
+          setAutoUploadTestQuality(normQ);
+          setPostQuality(normQ);
+          autoUploadQualityInitRef.current = true;
+        }
       }
     } catch {
       // silent retry on poll
@@ -676,6 +762,139 @@ export const BotControlDashboard: React.FC<BotControlDashboardProps> = ({
       loadHosting();
     }
   }, [activeTab, loadHosting]);
+
+  const handleRunAutoUploadTest = useCallback(
+    async (mode: 'diagnostic' | 'live_video' | 'live_message', isSilent = false) => {
+      if (!isSilent) setActionBusy(`auto-upload-${mode}`);
+      try {
+        const res = await apiFetch('/api/bot/auto-upload-test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode,
+            quality: autoUploadTestQuality,
+            targetChats: autoUploadTestTargetChats.length > 0 ? autoUploadTestTargetChats : undefined,
+          }),
+        });
+        const data: AutoUploadTestReport = await res.json();
+        if (res.ok && data?.readiness) {
+          setAutoUploadTestReport(data);
+          if (!isSilent) {
+            if (mode === 'diagnostic') {
+              if (data.readiness.overallStatus === 'ready') {
+                onShowToast('success', 'Auto-Upload System Ready', 'All 4 auto-upload pipeline stages passed.');
+              } else if (data.readiness.overallStatus === 'degraded') {
+                onShowToast('warning', 'System Degraded', 'Check warning stages in Auto-Upload System diagnostics.');
+              } else {
+                onShowToast('error', 'Pipeline Blocked', 'One or more required auto-upload stages failed.');
+              }
+            } else if (data.liveTest?.success) {
+              onShowToast('success', 'Live Upload Test Passed', data.liveTest.message);
+              loadOverview(true);
+            } else {
+              onShowToast('error', 'Live Upload Test Failed', data.liveTest?.message || 'Test upload could not complete.');
+            }
+          }
+        } else if (!isSilent) {
+          onShowToast('error', 'Auto-Upload Test Error', (data as any)?.error || 'Diagnostic request failed.');
+        }
+      } catch (err: any) {
+        if (!isSilent) {
+          onShowToast('error', 'Auto-Upload Test Error', err.message || 'Network failure');
+        }
+      } finally {
+        if (!isSilent) setActionBusy(null);
+      }
+    },
+    [autoUploadTestQuality, autoUploadTestTargetChats, loadOverview, onShowToast]
+  );
+
+  useEffect(() => {
+    if (activeTab === 'controls' && autoUploadTestReport === null) {
+      handleRunAutoUploadTest('diagnostic', true);
+    }
+  }, [activeTab, autoUploadTestReport, handleRunAutoUploadTest]);
+
+  const loadWebhookLogs = useCallback(
+    async (isSilent = false) => {
+      if (!isSilent) setWebhookLogsLoading(true);
+      try {
+        const params = new URLSearchParams({
+          direction: webhookLogDirection,
+          status: webhookLogStatus,
+          limit: '120',
+        });
+        if (webhookLogSearch.trim()) {
+          params.set('search', webhookLogSearch.trim());
+        }
+        const res = await apiFetch(`/api/bot/webhook-logs?${params.toString()}`);
+        if (res.ok) {
+          const data = await res.json();
+          setWebhookLogs(Array.isArray(data.logs) ? data.logs : []);
+          if (data.metrics) setWebhookLogMetrics(data.metrics);
+          setWebhookLogLastSyncedAt(data.serverTime || new Date().toISOString());
+        }
+      } catch {
+        // retain current log buffer on transient errors
+      } finally {
+        if (!isSilent) setWebhookLogsLoading(false);
+      }
+    },
+    [webhookLogDirection, webhookLogStatus, webhookLogSearch]
+  );
+
+  const handleTestIncomingWebhook = async () => {
+    setActionBusy('webhook-test-incoming');
+    try {
+      const res = await apiFetch('/api/bot/webhook/test-incoming', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '/status' }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        onShowToast('error', 'Webhook Probe Failed', data.error || 'Could not trigger test update.');
+      } else {
+        onShowToast('success', 'Incoming Webhook Logged', data.message || 'Simulated /status update recorded.');
+        await Promise.all([loadWebhookLogs(true), loadOverview(true)]);
+      }
+    } catch (err: any) {
+      onShowToast('error', 'Webhook Probe Error', err.message || 'Request failed');
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  const handleClearWebhookLogs = async () => {
+    setActionBusy('clear-webhook-logs');
+    try {
+      const res = await apiFetch('/api/bot/webhook-logs', { method: 'DELETE' });
+      if (res.ok) {
+        setWebhookLogs([]);
+        await Promise.all([loadWebhookLogs(true), loadOverview(true)]);
+        onShowToast('info', 'Webhook Stream Cleared', 'Cleared stored webhook and Bot API logs.');
+      }
+    } catch (err: any) {
+      onShowToast('error', 'Clear Failed', err.message);
+    } finally {
+      setActionBusy(null);
+    }
+  };
+
+  useEffect(() => {
+    if (activeTab === 'gateway') {
+      loadWebhookLogs();
+    }
+  }, [activeTab, loadWebhookLogs]);
+
+  // Real-time stream polling while viewing Webhook & Logs tab
+  useEffect(() => {
+    if (activeTab !== 'gateway' || !webhookLogLiveStream) return;
+    const timer = setInterval(() => {
+      loadWebhookLogs(true);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [activeTab, webhookLogLiveStream, loadWebhookLogs]);
 
   // Fast background polling while active tasks/uploads exist or user is inspecting queue or analytics
   useEffect(() => {
@@ -1519,7 +1738,12 @@ export const BotControlDashboard: React.FC<BotControlDashboardProps> = ({
             </span>
           </div>
           <div className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-            Cmd Listener: {overview?.commandListener.running ? `On (${overview.commandListener.handledCount})` : 'Off'}
+            Cmd Listener:{' '}
+            {overview?.healthy && overview?.commandListener.running
+              ? `On (${overview.commandListener.handledCount})`
+              : overview?.commandListener.lastError
+              ? 'Auth Error'
+              : 'Off'}
           </div>
         </AnalyticsPulseCard>
       </div>
@@ -1651,10 +1875,11 @@ export const BotControlDashboard: React.FC<BotControlDashboardProps> = ({
                             onChange={(e) => setPostQuality(e.target.value as any)}
                             className="w-full px-3 py-2 bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-lg text-xs text-slate-100 outline-none"
                           >
-                            <option value="best">Best Available</option>
-                            <option value="1080p">1080p Full HD</option>
-                            <option value="720p">720p HD</option>
+                            <option value="360p">360p (Telegram Fast)</option>
                             <option value="480p">480p Compact</option>
+                            <option value="720p">720p HD</option>
+                            <option value="1080p">1080p Full HD</option>
+                            <option value="best">Best Available</option>
                           </select>
                         </div>
                         <div>
@@ -2126,12 +2351,22 @@ ${previewWebhookUrl}`;
                       </span>
                       <span
                         className={`text-xs font-medium ${
-                          hosting?.mode === 'webhook' || hosting?.pollingRunning
+                          hosting?.mode === 'standby'
+                            ? 'text-slate-400'
+                            : !overview?.healthy
+                            ? 'text-amber-400'
+                            : hosting?.mode === 'webhook' || hosting?.pollingRunning
                             ? 'text-emerald-400'
                             : 'text-slate-400'
                         }`}
                       >
-                        {hosting?.mode === 'standby' ? 'Outbound Only' : 'Listener On'}
+                        {hosting?.mode === 'standby'
+                          ? 'Outbound Only'
+                          : !overview?.healthy
+                          ? 'Auth Required'
+                          : hosting?.mode === 'webhook' || hosting?.pollingRunning
+                          ? 'Listener On'
+                          : 'Paused'}
                       </span>
                     </div>
                     <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500">
@@ -2623,6 +2858,32 @@ ${previewWebhookUrl}`;
                     </button>
                   </div>
 
+                  {/* Default Bot Auto-Upload Quality */}
+                  <div className="py-3.5 flex items-center justify-between gap-4">
+                    <div>
+                      <div className="text-xs font-semibold text-slate-100">Default Bot Auto-Upload Quality</div>
+                      <div className="text-xs text-slate-400 mt-0.5">
+                        Used for direct bot chat URLs and /post commands when no quality is specified
+                      </div>
+                    </div>
+                    <select
+                      value={cfg?.autoUploadQuality || '360p'}
+                      onChange={(e) => {
+                        const q = e.target.value as '360p' | '480p' | '720p' | '1080p' | 'best';
+                        setAutoUploadTestQuality(q);
+                        updateMasterSwitch({ autoUploadQuality: q }, 'switch-auto-quality');
+                      }}
+                      disabled={actionBusy !== null}
+                      className="px-3 py-1.5 bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-lg text-xs font-semibold text-slate-100 outline-none cursor-pointer shrink-0"
+                    >
+                      <option value="360p">360p (Telegram Fast)</option>
+                      <option value="480p">480p Compact</option>
+                      <option value="720p">720p HD</option>
+                      <option value="1080p">1080p Full HD</option>
+                      <option value="best">Best Available</option>
+                    </select>
+                  </div>
+
                   {/* 10GB Ultra Size Limit Removal */}
                   <div className="py-3.5 last:pb-0 flex items-center justify-between gap-4">
                     <div>
@@ -2788,6 +3049,239 @@ ${previewWebhookUrl}`;
                     <span>{actionBusy === 'profile' ? 'Updating Telegram...' : 'Update Bot Profile'}</span>
                   </button>
                 </form>
+              </div>
+
+              {/* Full-Width Auto-Upload System & Live Pipeline Test Panel */}
+              <div className="lg:col-span-12 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-800">
+                  <div>
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      <h3 className="text-sm font-bold text-slate-100">Telegram Auto-Upload System &amp; Pipeline Test</h3>
+                      {autoUploadTestReport && (
+                        <span
+                          className={`text-xs font-mono font-semibold uppercase ${
+                            autoUploadTestReport.readiness.overallStatus === 'ready'
+                              ? 'text-emerald-400'
+                              : autoUploadTestReport.readiness.overallStatus === 'degraded'
+                              ? 'text-amber-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
+                          · {autoUploadTestReport.readiness.overallStatus}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Verify Bot Auth, Auto-Post Queue, FFmpeg/yt-dlp binaries, channel admin permissions, or dispatch a live synthetic {autoUploadTestQuality.toUpperCase()} MP4 test upload
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <select
+                      aria-label="Auto-upload test video quality"
+                      value={autoUploadTestQuality}
+                      onChange={(e) => setAutoUploadTestQuality(e.target.value as any)}
+                      className="px-2.5 py-2 bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-lg text-xs font-mono text-slate-200 outline-none cursor-pointer"
+                    >
+                      <option value="360p">360p Clip</option>
+                      <option value="480p">480p Clip</option>
+                      <option value="720p">720p Clip</option>
+                      <option value="1080p">1080p Clip</option>
+                    </select>
+
+                    <button
+                      type="button"
+                      onClick={() => handleRunAutoUploadTest('diagnostic')}
+                      disabled={actionBusy !== null}
+                      className="px-3.5 py-2 bg-slate-950 hover:bg-slate-800 border border-slate-700 text-slate-200 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {actionBusy === 'auto-upload-diagnostic' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-cyan-400" />
+                      ) : (
+                        <Activity className="w-3.5 h-3.5 text-cyan-400" />
+                      )}
+                      <span>Run System Check</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleRunAutoUploadTest('live_message')}
+                      disabled={actionBusy !== null}
+                      className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {actionBusy === 'auto-upload-live_message' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5 text-indigo-400" />
+                      )}
+                      <span>Test Text Broadcast</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleRunAutoUploadTest('live_video')}
+                      disabled={actionBusy !== null}
+                      className="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {actionBusy === 'auto-upload-live_video' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      <span>Run Live {autoUploadTestQuality.toUpperCase()} Video Test</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Target Channel Scope Selector */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-[11px] font-medium text-slate-400 uppercase tracking-wider">
+                      Test Target Channels:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setAutoUploadTestTargetChats([])}
+                      className={`text-xs font-medium cursor-pointer ${
+                        autoUploadTestTargetChats.length === 0 ? 'text-cyan-400 underline' : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      All Enabled ({activeChannelCount})
+                    </button>
+                    {channels.filter((c) => c.enabled !== false).map((ch) => {
+                      const active = autoUploadTestTargetChats.includes(ch.chatId);
+                      return (
+                        <label key={ch.chatId} className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={active}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setAutoUploadTestTargetChats((prev) => [...prev, ch.chatId]);
+                              } else {
+                                setAutoUploadTestTargetChats((prev) => prev.filter((id) => id !== ch.chatId));
+                              }
+                            }}
+                            className="rounded border-slate-700 bg-slate-950 text-cyan-500"
+                          />
+                          <span className="font-mono">{ch.chatId}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+
+                  {autoUploadTestReport && (
+                    <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                      Last verified: {new Date(autoUploadTestReport.testedAt).toLocaleTimeString()} · Gateway {autoUploadTestReport.pingMs} ms
+                    </span>
+                  )}
+                </div>
+
+                {/* 4-Stage Pipeline Status Matrix */}
+                {autoUploadTestReport ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {autoUploadTestReport.readiness.stages.map((st) => (
+                      <div
+                        key={st.id}
+                        className="p-3.5 bg-slate-950 border border-slate-800 rounded-lg flex items-start gap-3"
+                      >
+                        {st.status === 'pass' ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                        ) : st.status === 'warn' ? (
+                          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        ) : (
+                          <Ban className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold text-slate-100">{st.title}</span>
+                            <span
+                              className={`text-[11px] font-mono uppercase ${
+                                st.status === 'pass'
+                                  ? 'text-emerald-400'
+                                  : st.status === 'warn'
+                                  ? 'text-amber-400'
+                                  : 'text-rose-400'
+                              }`}
+                            >
+                              {st.status}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-300 mt-0.5">{st.summary}</p>
+                          {st.fixHint && (
+                            <p className="text-[11px] text-slate-400 mt-1">Fix: {st.fixHint}</p>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-6 text-center text-xs text-slate-400 bg-slate-950 border border-slate-800 rounded-lg">
+                    Click &ldquo;Run System Check&rdquo; or &ldquo;Run Live 360p Video Test&rdquo; to inspect all 4 auto-upload pipeline stages.
+                  </div>
+                )}
+
+                {/* Live Upload Test Delivery Result Report */}
+                {autoUploadTestReport?.liveTest && (
+                  <div
+                    className={`p-4 rounded-lg border space-y-2.5 ${
+                      autoUploadTestReport.liveTest.success
+                        ? 'bg-emerald-500/5 border-emerald-500/30'
+                        : 'bg-rose-500/5 border-rose-500/30'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-slate-100">
+                        {autoUploadTestReport.liveTest.type === 'live_video'
+                          ? `Live ${(autoUploadTestReport.liveTest.quality || '360p').toUpperCase()} Video Auto-Upload Test`
+                          : 'Live Channel Message Test'}{' '}
+                        —{' '}
+                        <span className={autoUploadTestReport.liveTest.success ? 'text-emerald-400' : 'text-rose-400'}>
+                          {autoUploadTestReport.liveTest.successCount}/{autoUploadTestReport.liveTest.totalTargets} Delivered
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono tabular-nums text-slate-400">
+                        {autoUploadTestReport.liveTest.taskId ? `Task ${autoUploadTestReport.liveTest.taskId}` : 'Pre-flight check'}
+                        {autoUploadTestReport.liveTest.formattedSize ? ` · ${autoUploadTestReport.liveTest.formattedSize}` : ''}
+                      </div>
+                    </div>
+
+                    <div className="text-xs text-slate-300">{autoUploadTestReport.liveTest.message}</div>
+
+                    {autoUploadTestReport.liveTest.results.length > 0 && (
+                      <div className="divide-y divide-slate-800 border border-slate-800 rounded-lg bg-slate-950/70">
+                        {autoUploadTestReport.liveTest.results.map((r) => (
+                          <div
+                            key={r.targetChat}
+                            className="px-3 py-2 flex items-center justify-between gap-3 text-xs"
+                          >
+                            <div className="min-w-0">
+                              <span className="font-mono text-slate-200">{r.targetChat}</span>
+                              {r.error && <div className="text-[11px] text-rose-400 truncate">{r.error}</div>}
+                            </div>
+                            {r.success ? (
+                              r.channelPostUrl ? (
+                                <a
+                                  href={r.channelPostUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-emerald-400 hover:underline font-medium shrink-0 inline-flex items-center gap-1"
+                                >
+                                  <span>View Post</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              ) : (
+                                <span className="text-emerald-400 font-medium shrink-0">Delivered</span>
+                              )
+                            ) : (
+                              <span className="text-rose-400 font-medium shrink-0">Failed</span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -3538,6 +4032,8 @@ ${previewWebhookUrl}`;
                                 {w.status}
                               </span>
                               <span className="text-slate-600"> · </span>
+                              <span className="text-cyan-300">{w.quality || '360p'}</span>
+                              <span className="text-slate-600"> · </span>
                               <span className="text-slate-300">{w.intervalMinutes}m</span>
                             </td>
                             <td className="py-3 pr-4 font-mono tabular-nums text-slate-300">
@@ -3573,9 +4069,347 @@ ${previewWebhookUrl}`;
             </div>
           )}
 
-          {/* TAB 5: WEBHOOK, RATE LIMIT & HISTORY LOGS */}
-          {activeTab === 'gateway' && (
+          {/* TAB 5: WEBHOOK, RATE LIMIT & REAL-TIME BOT API LOGS */}
+          {activeTab === 'gateway' && (() => {
+            const whMetrics = webhookLogMetrics || overview?.webhookLogsSummary || {
+              totalEvents: 0,
+              incomingCount: 0,
+              incomingProcessedCount: 0,
+              incomingRejectedCount: 0,
+              outboundBroadcastCount: 0,
+              outboundSuccessCount: 0,
+              outboundFailedCount: 0,
+              outboundSuccessRatePercent: null,
+              apiCallCount: 0,
+              apiSuccessCount: 0,
+              apiSuccessRatePercent: null,
+              avgLatencyMs: null,
+            };
+
+            return (
             <div className="space-y-4">
+              {/* 4-Column Real-Time Webhook & Broadcast Delivery KPI Strip */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="text-[11px] font-medium text-slate-400">Outbound Broadcast Rate</div>
+                  <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                    <span className="text-xl font-bold font-mono tabular-nums text-slate-100">
+                      {whMetrics.outboundSuccessRatePercent !== null
+                        ? `${whMetrics.outboundSuccessRatePercent}%`
+                        : '—'}
+                    </span>
+                    <span className="text-xs font-mono tabular-nums text-slate-400">
+                      {whMetrics.outboundSuccessCount}/{whMetrics.outboundBroadcastCount} sent
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500">
+                    {whMetrics.outboundFailedCount > 0 ? (
+                      <span className="text-rose-400">{whMetrics.outboundFailedCount} failed deliveries</span>
+                    ) : (
+                      'Zero outbound drops'
+                    )}
+                  </div>
+                </div>
+
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="text-[11px] font-medium text-slate-400">Incoming Bot Messages</div>
+                  <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                    <span className="text-xl font-bold font-mono tabular-nums text-cyan-400">
+                      {whMetrics.incomingCount}
+                    </span>
+                    <span className="text-xs font-mono tabular-nums text-slate-400">
+                      {whMetrics.incomingProcessedCount} processed
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500">
+                    {whMetrics.incomingRejectedCount > 0 ? (
+                      <span className="text-rose-400">{whMetrics.incomingRejectedCount} rejected secret</span>
+                    ) : (
+                      'Webhook & polling listener'
+                    )}
+                  </div>
+                </div>
+
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="text-[11px] font-medium text-slate-400">Bot API Call Health</div>
+                  <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                    <span className="text-xl font-bold font-mono tabular-nums text-slate-100">
+                      {whMetrics.apiSuccessRatePercent !== null
+                        ? `${whMetrics.apiSuccessRatePercent}%`
+                        : '—'}
+                    </span>
+                    <span className="text-xs font-mono tabular-nums text-slate-400">
+                      {whMetrics.avgLatencyMs !== null ? `${whMetrics.avgLatencyMs} ms avg` : 'No latency yet'}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500">
+                    {whMetrics.apiCallCount} tracked Bot API requests
+                  </div>
+                </div>
+
+                <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="text-[11px] font-medium text-slate-400">Webhook Stream Status</div>
+                  <div className="mt-1.5 flex items-baseline justify-between gap-2">
+                    <span
+                      className={`text-base sm:text-lg font-bold ${
+                        webhookLogLiveStream ? 'text-emerald-400' : 'text-slate-300'
+                      }`}
+                    >
+                      {webhookLogLiveStream ? 'Live · 2.5s' : 'Stream Paused'}
+                    </span>
+                    <span className="text-xs font-mono tabular-nums text-slate-400">
+                      {whMetrics.totalEvents} events
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11px] font-mono tabular-nums text-slate-500 truncate">
+                    {webhookLogLastSyncedAt
+                      ? `Synced ${new Date(webhookLogLastSyncedAt).toLocaleTimeString()}`
+                      : 'Waiting for traffic'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Dedicated Real-Time Webhook & Bot API Event Log Viewer */}
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+                <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-100">
+                      Real-Time Telegram Webhook &amp; Bot API Log Stream
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Monitor incoming bot messages, webhook receiver probes, and outbound channel delivery outcomes live
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setWebhookLogLiveStream((v) => !v)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold border whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5 transition-colors ${
+                        webhookLogLiveStream
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                          : 'bg-slate-950 border-slate-700 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      <Activity className="w-3.5 h-3.5" />
+                      <span>{webhookLogLiveStream ? 'Live Stream On' : 'Resume Stream'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleTestIncomingWebhook}
+                      disabled={actionBusy !== null}
+                      className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {actionBusy === 'webhook-test-incoming' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Webhook className="w-3.5 h-3.5" />
+                      )}
+                      <span>Test Incoming Webhook</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => loadWebhookLogs(false)}
+                      disabled={webhookLogsLoading}
+                      className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-200 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${webhookLogsLoading ? 'animate-spin text-cyan-400' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleClearWebhookLogs}
+                      disabled={actionBusy !== null}
+                      className="px-3 py-1.5 bg-slate-950 hover:bg-slate-800 border border-slate-800 text-rose-300 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Clear Stream
+                    </button>
+                  </div>
+                </div>
+
+                {/* Filter & Search Toolbar */}
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pt-2 border-t border-slate-800">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+                      {(
+                        [
+                          { id: 'all', label: 'All Events' },
+                          { id: 'incoming', label: 'Incoming Messages' },
+                          { id: 'outbound', label: 'Outbound Bot API' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setWebhookLogDirection(opt.id)}
+                          className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                            webhookLogDirection === opt.id
+                              ? 'bg-cyan-600 text-white'
+                              : 'text-slate-400 hover:text-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1 p-1 bg-slate-950 border border-slate-800 rounded-lg">
+                      {(
+                        [
+                          { id: 'all', label: 'All Outcomes' },
+                          { id: 'success', label: 'Delivered' },
+                          { id: 'failed', label: 'Failed' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setWebhookLogStatus(opt.id)}
+                          className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                            webhookLogStatus === opt.id
+                              ? 'bg-slate-800 text-slate-100'
+                              : 'text-slate-400 hover:text-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={webhookLogSearch}
+                      onChange={(e) => setWebhookLogSearch(e.target.value)}
+                      placeholder="Filter method, @channel, or error..."
+                      className="pl-8 pr-3 py-1.5 bg-slate-950 border border-slate-800 focus:border-cyan-500 rounded-lg text-xs text-slate-100 outline-none w-full sm:w-64"
+                    />
+                  </div>
+                </div>
+
+                {/* High-Density Real-Time Event Log Table */}
+                {webhookLogsLoading && webhookLogs.length === 0 ? (
+                  <div className="py-10 flex items-center justify-center gap-2 text-xs text-slate-400 border border-slate-800 rounded-lg">
+                    <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
+                    <span>Loading webhook &amp; Bot API stream...</span>
+                  </div>
+                ) : webhookLogs.length === 0 ? (
+                  <div className="py-10 px-4 text-center space-y-2.5 border border-dashed border-slate-800 rounded-lg">
+                    <div className="text-xs font-semibold text-slate-200">
+                      No Webhook or Bot API Events Recorded Yet
+                    </div>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      Incoming messages to your webhook receiver and outbound channel broadcasts will appear here in real time.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleTestIncomingWebhook}
+                      disabled={actionBusy !== null}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer"
+                    >
+                      <Webhook className="w-3.5 h-3.5" />
+                      <span>Test Incoming Webhook</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left border-collapse">
+                      <thead>
+                        <tr className="border-b border-slate-800 text-[11px] font-semibold text-slate-400">
+                          <th className="py-2 pr-4">Time</th>
+                          <th className="py-2 pr-4">Direction · Source</th>
+                          <th className="py-2 pr-4">Method · Target</th>
+                          <th className="py-2 pr-4">Payload &amp; Diagnostics</th>
+                          <th className="py-2 pr-4 text-right">Latency</th>
+                          <th className="py-2 text-right">Outcome</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800 text-xs">
+                        {webhookLogs.map((log) => {
+                          const isOk = log.status === 'delivered' || log.status === 'processed';
+                          const sourceLabel =
+                            log.source === 'webhook'
+                              ? 'Webhook'
+                              : log.source === 'polling'
+                              ? 'Polling'
+                              : 'Bot API';
+                          return (
+                            <tr key={log.id} className="hover:bg-slate-950/60">
+                              <td className="py-2.5 pr-4 font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                {new Date(log.timestamp).toLocaleTimeString()}
+                              </td>
+                              <td className="py-2.5 pr-4 whitespace-nowrap font-mono text-xs">
+                                <span
+                                  className={
+                                    log.direction === 'incoming' ? 'text-cyan-400 font-semibold' : 'text-indigo-400 font-semibold'
+                                  }
+                                >
+                                  {log.direction === 'incoming' ? 'IN' : 'OUT'}
+                                </span>
+                                <span className="text-slate-600"> · </span>
+                                <span className="text-slate-300">{sourceLabel}</span>
+                              </td>
+                              <td className="py-2.5 pr-4 whitespace-nowrap">
+                                <div className="font-mono text-slate-100">{log.method}</div>
+                                {(log.chatId || log.senderLabel) && (
+                                  <div className="text-[11px] font-mono text-slate-400">
+                                    {log.chatId || log.senderLabel}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 pr-4 max-w-md">
+                                <div className="text-slate-200 truncate">
+                                  {formatTelegramPreviewText(log.messagePreview, 180)}
+                                </div>
+                                {log.error && (
+                                  <div className="text-[11px] font-mono text-rose-400 truncate mt-0.5">
+                                    {log.httpStatus ? `HTTP ${log.httpStatus} · ` : ''}
+                                    {log.error}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-2.5 pr-4 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
+                                {typeof log.latencyMs === 'number' ? `${log.latencyMs} ms` : '—'}
+                              </td>
+                              <td className="py-2.5 text-right whitespace-nowrap">
+                                {isOk ? (
+                                  log.postUrl ? (
+                                    <a
+                                      href={log.postUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-emerald-400 hover:underline font-medium"
+                                    >
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      <span>{log.status === 'processed' ? 'Processed' : 'Delivered'}</span>
+                                    </a>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                                      <CheckCircle2 className="w-3.5 h-3.5" />
+                                      <span>{log.status === 'processed' ? 'Processed' : 'Delivered'}</span>
+                                    </span>
+                                  )
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-rose-400 font-medium">
+                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                    <span>{log.status === 'rejected' ? 'Rejected' : 'Failed'}</span>
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                 {/* Webhook Controller */}
                 <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
@@ -3828,7 +4662,8 @@ ${previewWebhookUrl}`;
                 )}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* TAB 6: CHANNEL ANALYTICS & DELIVERY STATS */}
           {activeTab === 'analytics' && (

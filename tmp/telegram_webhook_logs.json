@@ -1,0 +1,16 @@
+[
+  {
+    "id": "whlog_1797181508523_yhv2j",
+    "timestamp": "2026-12-13T17:05:08.523Z",
+    "direction": "incoming",
+    "source": "webhook",
+    "eventType": "webhook_message",
+    "method": "command./status",
+    "status": "processed",
+    "chatId": "@webhook_probe",
+    "senderLabel": "@webhook_probe",
+    "messagePreview": "/status",
+    "httpStatus": 200,
+    "updateId": 1797181508
+  }
+]
