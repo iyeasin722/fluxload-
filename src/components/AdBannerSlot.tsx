@@ -137,7 +137,7 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({
         className={
           isVisible
             ? `w-full rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2.5 ${className}`
-            : 'w-0 h-0 overflow-hidden m-0 p-0 border-0 pointer-events-none'
+            : 'w-full h-0 overflow-hidden m-0 p-0 border-0 pointer-events-none'
         }
       >
         {isVisible && (
@@ -162,7 +162,7 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({
           srcDoc={codeSrcDoc}
           sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
           referrerPolicy="origin"
-          style={isVisible ? { height: `${frameState.height}px` } : { height: '0px', width: '0px' }}
+          style={isVisible ? { height: `${frameState.height}px`, width: '100%' } : { height: '0px', width: '100%' }}
           className="w-full border-0 bg-transparent rounded-lg overflow-hidden block"
         />
       </section>
