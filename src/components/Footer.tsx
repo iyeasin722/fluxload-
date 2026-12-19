@@ -1,11 +1,17 @@
 import React from 'react';
-import { Shield, Lock, Activity } from 'lucide-react';
+import { Lock, Activity, Megaphone } from 'lucide-react';
 
 interface FooterProps {
   onOpenDiagnostics?: () => void;
+  onOpenAdsManager?: () => void;
+  activeAdCount?: number;
 }
 
-export const Footer: React.FC<FooterProps> = ({ onOpenDiagnostics }) => {
+export const Footer: React.FC<FooterProps> = ({
+  onOpenDiagnostics,
+  onOpenAdsManager,
+  activeAdCount = 0,
+}) => {
   return (
     <footer className="w-full max-w-[100vw] overflow-x-hidden border-t border-slate-800/80 bg-slate-950 py-8 px-4 mt-auto">
       <div className="max-w-5xl mx-auto flex flex-col md:flex-row items-center justify-between gap-4 text-xs text-slate-500">
@@ -37,9 +43,20 @@ export const Footer: React.FC<FooterProps> = ({ onOpenDiagnostics }) => {
           <span className="flex items-center gap-1.5 hover:text-slate-400 transition-colors">
             <Lock className="w-3.5 h-3.5 text-cyan-400" /> No Tracking
           </span>
-          <span className="flex items-center gap-1.5 hover:text-slate-400 transition-colors">
-            <Shield className="w-3.5 h-3.5 text-emerald-400" /> No Advertisements
-          </span>
+          {onOpenAdsManager ? (
+            <button
+              type="button"
+              onClick={onOpenAdsManager}
+              className="flex items-center gap-1.5 text-amber-400/90 hover:text-amber-300 transition-colors cursor-pointer"
+            >
+              <Megaphone className="w-3.5 h-3.5" />
+              <span>{activeAdCount > 0 ? `Ads Active (${activeAdCount})` : 'Manage Ads'}</span>
+            </button>
+          ) : (
+            <span className="flex items-center gap-1.5 hover:text-slate-400 transition-colors">
+              <Megaphone className="w-3.5 h-3.5 text-amber-400" /> Ad-Supported
+            </span>
+          )}
         </div>
 
         <div>

@@ -7,6 +7,7 @@ export type TelegramLogEventType =
   | 'polling_message'
   | 'broadcast_message'
   | 'media_upload'
+  | 'direct_sms'
   | 'bot_api_call';
 
 export type TelegramLogStatus = 'delivered' | 'processed' | 'failed' | 'rejected';

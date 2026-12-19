@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   evaluateAutoUploadSystemReadiness,
+  extractIncomingTelegramMediaAttachment,
   parseBotUploadCommand,
 } from './telegramAutoUpload';
 
@@ -119,3 +120,30 @@ test('evaluateAutoUploadSystemReadiness returns degraded when bot is paused or o
   assert.equal(report.stages.find((s) => s.id === 'automation')?.status, 'warn');
   assert.equal(report.stages.find((s) => s.id === 'channels')?.status, 'warn');
 });
+
+test('extractIncomingTelegramMediaAttachment detects video, video document, and caption', () => {
+  const vid = extractIncomingTelegramMediaAttachment({
+    video: { file_id: 'FILE_VID_1', file_name: 'clip.mp4', file_size: 4096000, mime_type: 'video/mp4' },
+    caption: 'Watch now',
+  });
+  assert.deepEqual(vid, {
+    kind: 'video',
+    method: 'sendVideo',
+    payloadField: 'video',
+    fileId: 'FILE_VID_1',
+    fileName: 'clip.mp4',
+    fileSizeBytes: 4096000,
+    mimeType: 'video/mp4',
+    caption: 'Watch now',
+  });
+
+  const docVid = extractIncomingTelegramMediaAttachment({
+    document: { file_id: 'FILE_DOC_1', file_name: 'movie.mkv', file_size: 9000000, mime_type: 'video/x-matroska' },
+  });
+  assert.equal(docVid?.method, 'sendVideo');
+  assert.equal(docVid?.payloadField, 'video');
+  assert.equal(docVid?.fileName, 'movie.mkv');
+
+  assert.equal(extractIncomingTelegramMediaAttachment({ text: '/status' }), null);
+});
+

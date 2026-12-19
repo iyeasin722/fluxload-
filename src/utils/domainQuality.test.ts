@@ -4,6 +4,8 @@ import {
   normalizeAutoDomainQuality,
   selectBestStreamVariant,
   shouldAutoPostTaskToTelegram,
+  resolveEffectiveDownloadQuality,
+  buildBoundedExtractorFormat,
 } from './domainQuality';
 
 test('normalizeAutoDomainQuality defaults to 360p for empty or invalid values', () => {
@@ -70,3 +72,62 @@ test('shouldAutoPostTaskToTelegram respects skip, force, pause, and globalAutoSe
     true
   );
 });
+
+test('resolveEffectiveDownloadQuality defaults empty quality to autoUploadQuality when auto-post is active', () => {
+  assert.equal(
+    resolveEffectiveDownloadQuality(undefined, {
+      botPaused: false,
+      autoSend: true,
+      autoUploadQuality: '360p',
+    }),
+    '360p'
+  );
+  assert.equal(
+    resolveEffectiveDownloadQuality('', {
+      botPaused: false,
+      autoSend: true,
+      autoUploadQuality: '480p',
+    }),
+    '480p'
+  );
+  assert.equal(
+    resolveEffectiveDownloadQuality('720p', {
+      botPaused: false,
+      autoSend: true,
+      autoUploadQuality: '360p',
+    }),
+    '720p'
+  );
+  assert.equal(
+    resolveEffectiveDownloadQuality(undefined, {
+      botPaused: true,
+      autoSend: true,
+      autoUploadQuality: '360p',
+    }),
+    'best'
+  );
+  assert.equal(
+    resolveEffectiveDownloadQuality(undefined, {
+      botPaused: false,
+      autoSend: false,
+      autoUploadQuality: '360p',
+    }),
+    'best'
+  );
+});
+
+test('buildBoundedExtractorFormat honors 360p height caps on Instagram, TikTok, and Telegram', () => {
+  const ig360 = buildBoundedExtractorFormat('instagram', '360p');
+  assert.ok(ig360.includes('height<=360'));
+
+  const igBest = buildBoundedExtractorFormat('instagram', 'best');
+  assert.ok(!igBest.includes('height<='));
+
+  const tt360 = buildBoundedExtractorFormat('tiktok_telegram', '360p');
+  assert.ok(tt360.includes('height<=360'));
+  assert.ok(tt360.includes('vcodec^=h264'));
+
+  const ttBest = buildBoundedExtractorFormat('tiktok_telegram', 'best');
+  assert.ok(!ttBest.includes('height<='));
+});
+

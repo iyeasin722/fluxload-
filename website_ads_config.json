@@ -1,0 +1,55 @@
+{
+  "globalEnabled": true,
+  "showPlaceholdersWhenEmpty": true,
+  "slots": {
+    "top_banner": {
+      "id": "top_banner",
+      "label": "Top Banner",
+      "sizeHint": "Above downloader · 728×90 responsive",
+      "enabled": false,
+      "mode": "sponsor",
+      "badgeLabel": "Sponsored",
+      "title": "",
+      "description": "",
+      "ctaText": "Learn More",
+      "targetUrl": "",
+      "imageUrl": "",
+      "embedCode": "",
+      "impressions": 0,
+      "clicks": 0
+    },
+    "in_feed": {
+      "id": "in_feed",
+      "label": "In-Feed Banner",
+      "sizeHint": "Below downloader · Flexible width",
+      "enabled": false,
+      "mode": "sponsor",
+      "badgeLabel": "Sponsored",
+      "title": "",
+      "description": "",
+      "ctaText": "Learn More",
+      "targetUrl": "",
+      "imageUrl": "",
+      "embedCode": "",
+      "impressions": 0,
+      "clicks": 0
+    },
+    "footer_banner": {
+      "id": "footer_banner",
+      "label": "Footer Banner",
+      "sizeHint": "Above footer · 728×90 responsive",
+      "enabled": false,
+      "mode": "sponsor",
+      "badgeLabel": "Sponsored",
+      "title": "",
+      "description": "",
+      "ctaText": "Learn More",
+      "targetUrl": "",
+      "imageUrl": "",
+      "embedCode": "",
+      "impressions": 0,
+      "clicks": 0
+    }
+  },
+  "updatedAt": "2026-12-19T16:41:28.126Z"
+}

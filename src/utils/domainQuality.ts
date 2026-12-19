@@ -100,3 +100,51 @@ export function shouldAutoPostTaskToTelegram(params: {
   if (params.globalAutoSend === false) return false;
   return true;
 }
+
+export function resolveEffectiveDownloadQuality(
+  requestedQuality: string | null | undefined,
+  opts: {
+    botPaused?: boolean;
+    autoSend?: boolean;
+    autoUploadQuality?: string | null;
+  }
+): string {
+  const explicit = typeof requestedQuality === 'string' ? requestedQuality.trim() : '';
+  if (explicit) {
+    return explicit;
+  }
+  if (!opts.botPaused && opts.autoSend !== false) {
+    return normalizeAutoDomainQuality(opts.autoUploadQuality, '360p');
+  }
+  return 'best';
+}
+
+export function buildBoundedExtractorFormat(
+  platform: 'instagram' | 'tiktok_telegram',
+  quality: string | null | undefined
+): string {
+  const reqQ = typeof quality === 'string' ? quality.trim().toLowerCase() : '';
+  const heightMap: Record<string, number> = {
+    '144p': 144,
+    '240p': 240,
+    '360p': 360,
+    '480p': 480,
+    '720p': 720,
+    '1080p': 1080,
+  };
+  const maxHeight = heightMap[reqQ];
+
+  if (platform === 'instagram') {
+    if (maxHeight) {
+      return `best[height<=${maxHeight}]/bestvideo[height<=${maxHeight}]+bestaudio/best/bestvideo+bestaudio`;
+    }
+    return 'best/bestvideo+bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]';
+  }
+
+  // TikTok & Telegram: prefer universal H.264/AVC1 while respecting requested max height
+  if (maxHeight) {
+    return `best[height<=${maxHeight}][vcodec^=h264][ext=mp4]/best[height<=${maxHeight}][vcodec^=avc1][ext=mp4]/bestvideo[height<=${maxHeight}][vcodec^=h264]+bestaudio/bestvideo[height<=${maxHeight}][ext=mp4]+bestaudio[ext=m4a]/best[height<=${maxHeight}][ext=mp4]/best[height<=${maxHeight}]/best[vcodec^=h264][ext=mp4]/best[ext=mp4]/best`;
+  }
+  return 'best[vcodec^=h264][ext=mp4]/best[vcodec^=avc1][ext=mp4]/bestvideo[vcodec^=h264]+bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best';
+}
+

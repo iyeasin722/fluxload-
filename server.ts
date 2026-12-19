@@ -21,8 +21,18 @@ const archiver: any = (archiverModule as any).default || archiverModule;
 
 import { getOrCreateUser, saveDownloadToHistory, getUserDownloadHistory } from "./src/db/users.ts";
 import { requireAuth, type AuthRequest } from "./src/middleware/auth.ts";
-import { normalizeAutoDomainQuality, selectBestStreamVariant, shouldAutoPostTaskToTelegram } from "./src/utils/domainQuality.ts";
-import { evaluateAutoUploadSystemReadiness, parseBotUploadCommand } from "./src/utils/telegramAutoUpload.ts";
+import {
+  normalizeAutoDomainQuality,
+  selectBestStreamVariant,
+  shouldAutoPostTaskToTelegram,
+  resolveEffectiveDownloadQuality,
+  buildBoundedExtractorFormat,
+} from "./src/utils/domainQuality.ts";
+import {
+  evaluateAutoUploadSystemReadiness,
+  extractIncomingTelegramMediaAttachment,
+  parseBotUploadCommand,
+} from "./src/utils/telegramAutoUpload.ts";
 import {
   computeWebhookLogMetrics,
   filterWebhookLogs,
@@ -30,6 +40,51 @@ import {
   summarizeIncomingTelegramUpdate,
   type TelegramWebhookLogEntry,
 } from "./src/utils/webhookLogs.ts";
+import {
+  buildTelegramTrendSeries,
+  type SubscriberSnapshot,
+} from "./src/utils/deliveryAnalytics.ts";
+import {
+  buildWatermarkFilterComplex,
+  normalizeWatermarkConfig,
+} from "./src/utils/videoWatermark.ts";
+import {
+  buildBotScanSummary,
+  parseBotTokenFormat,
+  type ScannedBotChannelItem,
+} from "./src/utils/botTokenScan.ts";
+import {
+  extractUserFromTelegramUpdate,
+  formatTelegramAdminRecord,
+  mergeBotUsersList,
+  parseDirectSmsTargets,
+  type BotAdminMember,
+  type BotUserRecord,
+} from "./src/utils/botAdminAndUsers.ts";
+import {
+  classifyRetryError,
+  getTokenReconnectGuidance,
+  isAutoRetryableOnRecovery,
+  isTokenExpiredError,
+  planCompactTelegramTranscode,
+  summarizeRetryQueue,
+  upsertRetryQueueItem,
+  type TelegramRetryQueueItem,
+} from "./src/utils/autoUploadUpgrade.ts";
+import {
+  normalizeChannelDistributionMode,
+  pickNextRoundRobinChannel,
+  resolveEffectiveTargetChannels,
+  type ChannelDistributionMode,
+} from "./src/utils/channelPostingMode.ts";
+import {
+  AD_PLACEMENT_IDS,
+  computeAdsSummary,
+  createDefaultWebsiteAdsConfig,
+  normalizeWebsiteAdsConfig,
+  type AdPlacementId,
+  type WebsiteAdsConfig,
+} from "./src/utils/websiteAds.ts";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -130,7 +185,10 @@ if (!fs.existsSync(UPLOAD_DIR)) {
 }
 const upload = multer({
   dest: UPLOAD_DIR,
-  limits: { fileSize: 1024 * 1024 * 1024 } // 1 GB file conversion limit
+  limits: {
+    fileSize: 1024 * 1024 * 1024, // 1 GB file conversion limit
+    fieldSize: 20 * 1024 * 1024, // 20 MB text field limit for sticker data URLs
+  },
 });
 
 const defaultLocalTmp = path.join(process.cwd(), "tmp", "yt-dlp");
@@ -2274,19 +2332,12 @@ function executeDownloadTask(
   if (type === "audio") {
     formatSpec = "bestaudio/best";
   } else if (isInstagram) {
-    if (type === "audio") {
-      formatSpec = "bestaudio/best";
-    } else if (quality === "720p") {
-      formatSpec = "best[height<=720]/bestvideo[height<=720]+bestaudio/best/bestvideo+bestaudio";
-    } else if (quality === "1080p") {
-      formatSpec = "best[height<=1080]/bestvideo[height<=1080]+bestaudio/best/bestvideo+bestaudio";
-    } else {
-      // Instagram serves both single progressive mp4 streams and separate DASH streams
-      formatSpec = "best/bestvideo+bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]";
-    }
+    formatSpec = type === "audio"
+      ? "bestaudio/best"
+      : buildBoundedExtractorFormat("instagram", quality);
   } else if (isTikTok || isTelegram) {
-    // Prefer universal H.264 over HEVC/ByteVC1 on TikTok & Telegram
-    formatSpec = "best[vcodec^=h264][ext=mp4]/best[vcodec^=avc1][ext=mp4]/bestvideo[vcodec^=h264]+bestaudio/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best";
+    // Prefer universal H.264 over HEVC/ByteVC1 on TikTok & Telegram while respecting height cap (e.g. 360p)
+    formatSpec = buildBoundedExtractorFormat("tiktok_telegram", quality);
   } else if (isXHamster) {
     // xHamster delivers HLS single/combined streams
     if (quality === "144p") {
@@ -2886,6 +2937,12 @@ app.post(["/api/download", "/api/jobs"], async (req, res) => {
 
   const taskId = crypto.randomUUID();
   const fileExt = format || (type === "audio" ? "mp3" : "mp4");
+  const tgCfg = getSavedTelegramConfig();
+  const effectiveQuality = resolveEffectiveDownloadQuality(quality, {
+    botPaused: Boolean(tgCfg.botPaused),
+    autoSend: tgCfg.autoSend !== false,
+    autoUploadQuality: tgCfg.autoUploadQuality,
+  });
   const options: DownloadExtraOptions = {
     trimStart,
     trimEnd,
@@ -2907,7 +2964,7 @@ app.post(["/api/download", "/api/jobs"], async (req, res) => {
       url,
       title: title || "Scheduled Media",
       type: type || "video",
-      quality: quality || "best",
+      quality: effectiveQuality,
       format: fileExt,
       status: "queued",
       progress: 0,
@@ -2925,7 +2982,7 @@ app.post(["/api/download", "/api/jobs"], async (req, res) => {
         current.status = "downloading";
         current.speed = "Connecting...";
         current.progress = 1;
-        executeDownloadTask(taskId, url, type || "video", quality || "best", format, title, bdixFirstSpeed !== false, options);
+        executeDownloadTask(taskId, url, type || "video", effectiveQuality, format, title, bdixFirstSpeed !== false, options);
       }
     }, delayMs);
     scheduledTask.process = timer;
@@ -2933,8 +2990,8 @@ app.post(["/api/download", "/api/jobs"], async (req, res) => {
     return safeJson(res, 200, { id: taskId, jobId: taskId, status: "queued", scheduled: true });
   }
 
-  executeDownloadTask(taskId, url, type || "video", quality || "best", format, title, bdixFirstSpeed !== false, options);
-  safeJson(res, 200, { id: taskId, jobId: taskId, status: "downloading" });
+  executeDownloadTask(taskId, url, type || "video", effectiveQuality, format, title, bdixFirstSpeed !== false, options);
+  safeJson(res, 200, { id: taskId, jobId: taskId, status: "downloading", quality: effectiveQuality });
 });
 
 // API: Local File Transcoder / Converter using FFmpeg
@@ -3064,6 +3121,12 @@ app.post("/api/batch-download", async (req, res) => {
     }
 
     const taskId = crypto.randomUUID();
+    const tgCfg = getSavedTelegramConfig();
+    const itemQuality = resolveEffectiveDownloadQuality(item.quality, {
+      botPaused: Boolean(tgCfg.botPaused),
+      autoSend: tgCfg.autoSend !== false,
+      autoUploadQuality: tgCfg.autoUploadQuality,
+    });
 
     const activeCount = Array.from(activeTasks.values()).filter(
       (t) => t.status === "downloading" || t.status === "processing"
@@ -3071,7 +3134,7 @@ app.post("/api/batch-download", async (req, res) => {
 
     if (activeCount < maxBatchConcurrency) {
       console.log(`[Batch Download] Starting task immediately (concurrency ${maxBatchConcurrency}): ${taskId} (${item.title || url})`);
-      executeDownloadTask(taskId, url, item.type || "video", item.quality || "best", item.format, item.title);
+      executeDownloadTask(taskId, url, item.type || "video", itemQuality, item.format, item.title);
       tasks.push({ id: item.id, taskId, status: "downloading" });
     } else {
       console.log(`[Batch Download] Queuing task for sequential processing: ${taskId} (${item.title || url})`);
@@ -3079,7 +3142,7 @@ app.post("/api/batch-download", async (req, res) => {
         id: taskId,
         url,
         type: item.type || "video",
-        quality: item.quality || "best",
+        quality: itemQuality,
         format: item.format || (item.type === "audio" ? "mp3" : "mp4"),
         title: item.title,
         status: "queued",
@@ -3094,7 +3157,7 @@ app.post("/api/batch-download", async (req, res) => {
         taskId,
         url,
         type: item.type || "video",
-        quality: item.quality || "best",
+        quality: itemQuality,
         format: item.format,
         title: item.title,
         bdixSpeed: bdixFirstSpeed !== false,
@@ -3186,6 +3249,12 @@ async function triggerScheduledBatchExecution(batch: ScheduledBatchRecord): Prom
 
       const taskId = crypto.randomUUID();
       batch.executedTaskIds.push(taskId);
+      const tgCfg = getSavedTelegramConfig();
+      const schedQuality = resolveEffectiveDownloadQuality(item.quality, {
+        botPaused: Boolean(tgCfg.botPaused),
+        autoSend: batch.autoSendTelegram !== false && tgCfg.autoSend !== false,
+        autoUploadQuality: tgCfg.autoUploadQuality,
+      });
 
       const activeCount = Array.from(activeTasks.values()).filter(
         (t) => t.status === "downloading" || t.status === "processing"
@@ -3193,14 +3262,14 @@ async function triggerScheduledBatchExecution(batch: ScheduledBatchRecord): Prom
 
       if (activeCount < maxBatchConcurrency) {
         console.log(`[Batch Scheduler] Starting scheduled task immediately: ${taskId} (${item.title || url})`);
-        executeDownloadTask(taskId, url, item.type || "video", item.quality || "best", item.format, item.title);
+        executeDownloadTask(taskId, url, item.type || "video", schedQuality, item.format, item.title);
       } else {
         console.log(`[Batch Scheduler] Queuing scheduled task for sequential processing: ${taskId} (${item.title || url})`);
         const queuedTask: ActiveTask = {
           id: taskId,
           url,
           type: item.type || "video",
-          quality: item.quality || "best",
+          quality: schedQuality,
           format: item.format || (item.type === "audio" ? "mp3" : "mp4"),
           title: item.title,
           status: "queued",
@@ -3215,7 +3284,7 @@ async function triggerScheduledBatchExecution(batch: ScheduledBatchRecord): Prom
           taskId,
           url,
           type: item.type || "video",
-          quality: item.quality || "best",
+          quality: schedQuality,
           format: item.format,
           title: item.title,
           bdixSpeed: true,
@@ -6198,6 +6267,274 @@ app.post("/api/trim-media", upload.single("file") as any, async (req, res) => {
   }
 });
 
+// GET /api/media/server-preview (Stream a cached server video file safely with HTTP Range support)
+app.get("/api/media/server-preview", (req, res) => {
+  try {
+    const rawName = typeof req.query.filename === "string" ? req.query.filename : "";
+    const safeName = path.basename(rawName);
+    if (!safeName || !fs.existsSync(TEMP_DIR)) {
+      return safeJson(res, 404, { error: "Media file not found." });
+    }
+    const fullPath = path.join(TEMP_DIR, safeName);
+    if (!fs.existsSync(fullPath)) {
+      return safeJson(res, 404, { error: "Media file not found." });
+    }
+    const stat = fs.statSync(fullPath);
+    const ext = path.extname(safeName).toLowerCase();
+    const contentType =
+      ext === ".webm" ? "video/webm" : ext === ".mkv" ? "video/x-matroska" : ext === ".mov" ? "video/quicktime" : "video/mp4";
+
+    const range = req.headers.range;
+    if (range) {
+      const parts = range.replace(/bytes=/, "").split("-");
+      const start = parseInt(parts[0], 10);
+      const end = parts[1] ? parseInt(parts[1], 10) : stat.size - 1;
+      const chunkSize = end - start + 1;
+      res.writeHead(206, {
+        "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+        "Accept-Ranges": "bytes",
+        "Content-Length": chunkSize,
+        "Content-Type": contentType,
+      });
+      fs.createReadStream(fullPath, { start, end }).pipe(res);
+    } else {
+      res.writeHead(200, {
+        "Content-Length": stat.size,
+        "Content-Type": contentType,
+        "Accept-Ranges": "bytes",
+      });
+      fs.createReadStream(fullPath).pipe(res);
+    }
+  } catch (err: any) {
+    safeJson(res, 500, { error: err?.message || "Failed to stream preview" });
+  }
+});
+
+// POST /api/watermark-video (Watermark a downloaded or uploaded video with custom text and/or sticker overlay)
+app.post("/api/watermark-video", upload.single("video") as any, async (req, res) => {
+  let tempStickerPath: string | null = null;
+  let uploadedInputPath: string | null = req.file?.path || null;
+
+  const cleanupTempArtifacts = () => {
+    if (tempStickerPath && fs.existsSync(tempStickerPath)) {
+      try { fs.unlinkSync(tempStickerPath); } catch {}
+    }
+    if (uploadedInputPath && fs.existsSync(uploadedInputPath)) {
+      try { fs.unlinkSync(uploadedInputPath); } catch {}
+    }
+  };
+
+  try {
+    const rawConfig = req.body?.config;
+    let parsedConfigInput: any = {};
+    if (typeof rawConfig === "string" && rawConfig.trim()) {
+      try {
+        parsedConfigInput = JSON.parse(rawConfig);
+      } catch {
+        parsedConfigInput = {};
+      }
+    } else if (rawConfig && typeof rawConfig === "object") {
+      parsedConfigInput = rawConfig;
+    }
+
+    const watermarkCfg = normalizeWatermarkConfig(parsedConfigInput);
+    const serverFilename = typeof req.body?.serverFilename === "string" ? path.basename(req.body.serverFilename) : "";
+    const taskId = typeof req.body?.taskId === "string" ? req.body.taskId.trim() : "";
+
+    let inputVideoPath: string | null = null;
+    let baseTitle = "fluxload_video";
+
+    if (req.file && fs.existsSync(req.file.path)) {
+      inputVideoPath = req.file.path;
+      baseTitle = path.parse(req.file.originalname || "video").name;
+    } else if (taskId) {
+      const task = activeTasks.get(taskId);
+      const taskPath = task?.filePath || task?.filepath;
+      if (taskPath && fs.existsSync(taskPath)) {
+        inputVideoPath = taskPath;
+        baseTitle = path.parse(task?.filename || task?.title || "video").name;
+      }
+    } else if (serverFilename && fs.existsSync(TEMP_DIR)) {
+      const candidate = path.join(TEMP_DIR, serverFilename);
+      if (fs.existsSync(candidate)) {
+        inputVideoPath = candidate;
+        baseTitle = path.parse(serverFilename).name;
+      }
+    }
+
+    if (!inputVideoPath || !fs.existsSync(inputVideoPath)) {
+      cleanupTempArtifacts();
+      return safeJson(res, 404, { error: "Source video not found. Select a downloaded video or upload a local file." });
+    }
+
+    // Decode sticker data URL if needed for sticker or both mode
+    const stickerDataUrl = typeof req.body?.stickerDataUrl === "string" ? req.body.stickerDataUrl.trim() : "";
+    let hasSticker = false;
+    if ((watermarkCfg.mode === "sticker" || watermarkCfg.mode === "both") && stickerDataUrl) {
+      const match = stickerDataUrl.match(/^data:image\/(png|webp|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/);
+      if (match) {
+        const ext = match[1] === "jpeg" ? "jpg" : match[1];
+        const buf = Buffer.from(match[2], "base64");
+        if (buf.length > 0 && buf.length <= 10 * 1024 * 1024) {
+          tempStickerPath = path.join(TEMP_DIR, `wm_sticker_${crypto.randomUUID().slice(0, 8)}.${ext}`);
+          fs.writeFileSync(tempStickerPath, buf);
+          hasSticker = true;
+        }
+      }
+    }
+
+    if (watermarkCfg.mode === "sticker" && !hasSticker) {
+      cleanupTempArtifacts();
+      return safeJson(res, 400, { error: "Sticker image data is missing for sticker watermark mode." });
+    }
+
+    const fontCandidates = [
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    const fontFile = fontCandidates.find((p) => fs.existsSync(p)) || fontCandidates[0];
+
+    const { filterComplex, mapVideo, appliedModes } = buildWatermarkFilterComplex({
+      hasSticker,
+      config: watermarkCfg,
+      fontFile,
+    });
+
+    const wmJobId = `wm_${crypto.randomUUID().slice(0, 10)}`;
+    const cleanBase = sanitizeFilename(baseTitle).replace(/_watermarked$/i, "") || "fluxload_video";
+    const outFilename = `${cleanBase}_watermarked.mp4`;
+    const outFilePath = path.join(TEMP_DIR, `${wmJobId}.mp4`);
+
+    const ffmpegArgs: string[] = ["-y", "-i", inputVideoPath];
+    if (hasSticker && tempStickerPath) {
+      ffmpegArgs.push("-i", tempStickerPath);
+    }
+    ffmpegArgs.push(
+      "-filter_complex",
+      filterComplex,
+      "-map",
+      mapVideo,
+      "-map",
+      "0:a?",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "fast",
+      "-crf",
+      "22",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-movflags",
+      "+faststart",
+      outFilePath
+    );
+
+    const startTime = Date.now();
+    const proc = spawn("ffmpeg", ffmpegArgs);
+    let stderrLog = "";
+    proc.stderr?.on("data", (d) => {
+      stderrLog += d.toString();
+    });
+
+    proc.on("close", (code) => {
+      cleanupTempArtifacts();
+
+      if (code === 0 && fs.existsSync(outFilePath) && fs.statSync(outFilePath).size > 1024) {
+        const stat = fs.statSync(outFilePath);
+        const formattedSize = formatBytesCompact(stat.size);
+        const downloadUrl = `/api/file/${wmJobId}?download=true&filename=${encodeURIComponent(outFilename)}`;
+        const streamUrl = `/api/file/${wmJobId}?inline=true&filename=${encodeURIComponent(outFilename)}`;
+
+        const wmTask: ActiveTask = {
+          id: wmJobId,
+          url: "video-watermark",
+          title: `${cleanBase} (Watermarked)`,
+          type: "video",
+          quality: "watermarked",
+          format: "mp4",
+          status: "completed",
+          progress: 100,
+          speed: "Done",
+          downloadedSize: formattedSize,
+          totalSize: formattedSize,
+          eta: "00:00",
+          filename: outFilename,
+          filepath: outFilePath,
+          filePath: outFilePath,
+          downloadUrl,
+        };
+
+        const wantAutoUpload = String(req.body?.autoUploadTelegram || "").toLowerCase() === "true";
+        let telegramAutoUploadQueued = false;
+        let telegramAutoUploadNote: string | undefined;
+
+        if (wantAutoUpload) {
+          const tgCfg = getSavedTelegramConfig();
+          if (!tgCfg.botToken) {
+            telegramAutoUploadNote = "Telegram bot token is not configured.";
+          } else if (tgCfg.botPaused) {
+            telegramAutoUploadNote = "Bot is paused — unpause to auto-upload.";
+          } else {
+            (wmTask as any).forceTelegramBroadcast = true;
+            if (watermarkCfg.text?.trim()) {
+              (wmTask as any).customTelegramCaption = `${cleanBase} · ${watermarkCfg.text.trim()}`;
+            }
+            if (typeof req.body?.targetChats === "string" && req.body.targetChats.trim()) {
+              const splitTargets = req.body.targetChats
+                .split(/[,;\s]+/)
+                .map((s: string) => s.trim())
+                .filter(Boolean);
+              if (splitTargets.length > 0) {
+                (wmTask as any).customTelegramTargets = splitTargets;
+              }
+            }
+            telegramAutoUploadQueued = true;
+          }
+        }
+
+        activeTasks.set(wmJobId, wmTask);
+        if (telegramAutoUploadQueued) {
+          autoUploadCompletedTaskToTelegram(wmTask);
+        }
+
+        return safeJson(res, 200, {
+          success: true,
+          jobId: wmJobId,
+          filename: outFilename,
+          downloadUrl,
+          streamUrl,
+          fileSize: stat.size,
+          formattedSize,
+          appliedMode: appliedModes,
+          durationMs: Date.now() - startTime,
+          telegramAutoUploadQueued,
+          telegramAutoUploadNote,
+        });
+      }
+
+      if (fs.existsSync(outFilePath)) {
+        try { fs.unlinkSync(outFilePath); } catch {}
+      }
+      console.error("[Video Watermark FFmpeg Failed]:", stderrLog.slice(-500));
+      return safeJson(res, 500, {
+        error: `Watermarking failed: ${stderrLog.trim().split("\n").slice(-2).join(" ") || "FFmpeg error"}`,
+      });
+    });
+
+    proc.on("error", (err) => {
+      cleanupTempArtifacts();
+      return safeJson(res, 500, { error: `FFmpeg spawn error: ${err.message}` });
+    });
+  } catch (err: any) {
+    cleanupTempArtifacts();
+    return safeJson(res, 500, { error: err?.message || "Failed to watermark video" });
+  }
+});
+
 // API: Get File & Auto Cleanup (Streaming implementation with Mobile & Safari Range Support)
 app.all(["/api/file/:jobId", "/api/jobs/:jobId/file", "/api/download/:jobId"], (req, res) => {
   if (req.method !== "GET" && req.method !== "HEAD") {
@@ -6539,6 +6876,115 @@ function saveTelegramWebhookLogs(list: TelegramWebhookLogEntry[]) {
   }
 }
 
+const TELEGRAM_BOT_USERS_PATH = path.join(process.cwd(), "telegram_bot_users.json");
+const TELEGRAM_BOT_USERS_TMP_PATH = path.join(process.cwd(), "tmp", "telegram_bot_users.json");
+let botUsersCache: BotUserRecord[] | null = null;
+
+function getSavedBotUsers(): BotUserRecord[] {
+  if (botUsersCache) return botUsersCache;
+  for (const p of [TELEGRAM_BOT_USERS_PATH, TELEGRAM_BOT_USERS_TMP_PATH]) {
+    if (fs.existsSync(p)) {
+      try {
+        const raw = fs.readFileSync(p, "utf-8");
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          botUsersCache = parsed;
+          return botUsersCache;
+        }
+      } catch {}
+    }
+  }
+  botUsersCache = [];
+  return botUsersCache;
+}
+
+function saveBotUsers(list: BotUserRecord[]) {
+  const sliced = list.slice(0, 500);
+  botUsersCache = sliced;
+  try {
+    const data = JSON.stringify(sliced, null, 2);
+    if (!fs.existsSync(path.dirname(TELEGRAM_BOT_USERS_TMP_PATH))) {
+      fs.mkdirSync(path.dirname(TELEGRAM_BOT_USERS_TMP_PATH), { recursive: true });
+    }
+    fs.writeFileSync(TELEGRAM_BOT_USERS_PATH, data, "utf-8");
+    fs.writeFileSync(TELEGRAM_BOT_USERS_TMP_PATH, data, "utf-8");
+  } catch (err) {
+    console.warn("[Bot Users Save Error]", err);
+  }
+}
+
+function recordBotUsersFromUpdates(updates: any[], source: BotUserRecord["source"] = "webhook"): BotUserRecord[] {
+  const extracted: BotUserRecord[] = [];
+  for (const u of updates) {
+    const rec = extractUserFromTelegramUpdate(u, source);
+    if (rec) extracted.push(rec);
+  }
+  if (extracted.length > 0) {
+    const merged = mergeBotUsersList(getSavedBotUsers(), extracted);
+    saveBotUsers(merged);
+  }
+  return extracted;
+}
+
+const TELEGRAM_SUBSCRIBER_HISTORY_PATH = path.join(process.cwd(), "telegram_subscriber_history.json");
+const TELEGRAM_SUBSCRIBER_HISTORY_TMP_PATH = path.join(process.cwd(), "tmp", "telegram_subscriber_history.json");
+let subscriberHistoryCache: SubscriberSnapshot[] | null = null;
+
+function getTelegramSubscriberHistory(): SubscriberSnapshot[] {
+  if (subscriberHistoryCache) return subscriberHistoryCache;
+  for (const p of [TELEGRAM_SUBSCRIBER_HISTORY_PATH, TELEGRAM_SUBSCRIBER_HISTORY_TMP_PATH]) {
+    if (fs.existsSync(p)) {
+      try {
+        const raw = fs.readFileSync(p, "utf-8");
+        const list = JSON.parse(raw);
+        if (Array.isArray(list)) {
+          subscriberHistoryCache = list;
+          return subscriberHistoryCache;
+        }
+      } catch {}
+    }
+  }
+  subscriberHistoryCache = [];
+  return subscriberHistoryCache;
+}
+
+function saveTelegramSubscriberHistory(list: SubscriberSnapshot[]) {
+  const sorted = [...list].sort((a, b) => a.date.localeCompare(b.date)).slice(-365);
+  subscriberHistoryCache = sorted;
+  try {
+    const data = JSON.stringify(sorted, null, 2);
+    if (!fs.existsSync(path.dirname(TELEGRAM_SUBSCRIBER_HISTORY_TMP_PATH))) {
+      fs.mkdirSync(path.dirname(TELEGRAM_SUBSCRIBER_HISTORY_TMP_PATH), { recursive: true });
+    }
+    fs.writeFileSync(TELEGRAM_SUBSCRIBER_HISTORY_PATH, data, "utf-8");
+    fs.writeFileSync(TELEGRAM_SUBSCRIBER_HISTORY_TMP_PATH, data, "utf-8");
+  } catch (err) {
+    console.warn("[Subscriber History Save Error]", err);
+  }
+}
+
+function upsertDailySubscriberSnapshot(byChannel: Record<string, number>): SubscriberSnapshot | null {
+  const entries = Object.entries(byChannel).filter(([, count]) => typeof count === "number" && count >= 0);
+  if (entries.length === 0) return null;
+  const now = new Date();
+  const date = now.toISOString().slice(0, 10);
+  const existing = getTelegramSubscriberHistory();
+  const prevToday = existing.find((s) => s.date === date);
+  const mergedByChannel: Record<string, number> = {
+    ...(prevToday?.byChannel || {}),
+    ...Object.fromEntries(entries),
+  };
+  const totalSubscribers = Object.values(mergedByChannel).reduce((sum, n) => sum + (Number(n) || 0), 0);
+  const snapshot: SubscriberSnapshot = {
+    date,
+    timestamp: now.toISOString(),
+    totalSubscribers,
+    byChannel: mergedByChannel,
+  };
+  saveTelegramSubscriberHistory([...existing.filter((s) => s.date !== date), snapshot]);
+  return snapshot;
+}
+
 function appendTelegramWebhookLog(
   partial: Omit<TelegramWebhookLogEntry, "id" | "timestamp"> & { id?: string; timestamp?: string }
 ) {
@@ -6595,6 +7041,8 @@ interface SavedTelegramConfig {
   uploadDeliveryMode?: 'smart_10gb' | 'direct_50mb' | 'local_2gb';
   localApiServerUrl?: string;
   autoUploadQuality?: string;
+  channelDistributionMode?: ChannelDistributionMode;
+  lastChannelRoundRobinIndex?: number;
 }
 
 // Telegram API rate limit & health monitoring
@@ -6667,6 +7115,10 @@ function getSavedTelegramConfig(): SavedTelegramConfig {
             uploadDeliveryMode: parsed.uploadDeliveryMode || "smart_10gb",
             localApiServerUrl: parsed.localApiServerUrl || "",
             autoUploadQuality: normalizeAutoDomainQuality(parsed.autoUploadQuality, "360p"),
+            channelDistributionMode: normalizeChannelDistributionMode(parsed.channelDistributionMode, "one_per_channel"),
+            lastChannelRoundRobinIndex: Number.isInteger(parsed.lastChannelRoundRobinIndex)
+              ? parsed.lastChannelRoundRobinIndex
+              : -1,
           };
           break;
         }
@@ -6689,6 +7141,8 @@ function getSavedTelegramConfig(): SavedTelegramConfig {
       maxUploadGb: 10,
       uploadDeliveryMode: "smart_10gb",
       autoUploadQuality: "360p",
+      channelDistributionMode: "one_per_channel",
+      lastChannelRoundRobinIndex: -1,
     };
   }
 
@@ -6721,43 +7175,52 @@ function getSavedTelegramConfig(): SavedTelegramConfig {
 }
 
 function getTargetChannelList(cfg: SavedTelegramConfig, customTarget?: string | string[], onlyCustom = false): string[] {
-  const result: string[] = [];
+  const explicitResult: string[] = [];
 
-  // 1. Gather all active configured channels from saved config (all channels)
-  if (!onlyCustom) {
-    if (cfg.channels && Array.isArray(cfg.channels)) {
-      for (const ch of cfg.channels) {
-        if (ch.enabled !== false && ch.chatId) {
-          const clean = sanitizeTelegramChatId(ch.chatId);
-          if (clean && !result.includes(clean)) result.push(clean);
-        }
-      }
-    }
-    if (cfg.chatId) {
-      const clean = sanitizeTelegramChatId(cfg.chatId);
-      if (clean && !result.includes(clean)) result.push(clean);
-    }
-  }
-
-  // 2. Also include any custom targets provided
   if (customTarget) {
     if (Array.isArray(customTarget)) {
       for (const c of customTarget) {
         const clean = sanitizeTelegramChatId(c);
-        if (clean && !result.includes(clean)) result.push(clean);
+        if (clean && !explicitResult.includes(clean)) explicitResult.push(clean);
       }
     } else if (typeof customTarget === "string") {
       const parts = customTarget.split(/[,;\s]+/).map(s => s.trim()).filter(Boolean);
       for (const p of parts) {
         const clean = sanitizeTelegramChatId(p);
-        if (clean && !result.includes(clean)) result.push(clean);
+        if (clean && !explicitResult.includes(clean)) explicitResult.push(clean);
       }
     }
   }
 
-  // Fallback to official channel if list is empty or doesn't have @FluxLoad
-  if (!result.includes("@FluxLoad")) {
-    result.unshift("@FluxLoad");
+  // Strictly honor explicit target selection when requested or provided with onlyCustom
+  if (onlyCustom && explicitResult.length > 0) {
+    return explicitResult;
+  }
+
+  const result: string[] = [];
+
+  // 1. Gather all active configured channels from saved config
+  if (cfg.channels && Array.isArray(cfg.channels)) {
+    for (const ch of cfg.channels) {
+      if (ch.enabled !== false && ch.chatId) {
+        const clean = sanitizeTelegramChatId(ch.chatId);
+        if (clean && !result.includes(clean)) result.push(clean);
+      }
+    }
+  }
+  if (cfg.chatId) {
+    const clean = sanitizeTelegramChatId(cfg.chatId);
+    if (clean && !result.includes(clean)) result.push(clean);
+  }
+
+  // 2. Append any extra custom targets when not in strict onlyCustom mode
+  for (const clean of explicitResult) {
+    if (!result.includes(clean)) result.push(clean);
+  }
+
+  // Fallback to official channel only if nothing is enabled
+  if (result.length === 0) {
+    result.push("@FluxLoad");
   }
 
   return result;
@@ -7039,6 +7502,209 @@ interface BroadcastMediaResult {
   adminAddUrl?: string;
 }
 
+const TELEGRAM_RETRY_QUEUE_PATH = path.join(process.cwd(), "telegram_retry_queue.json");
+let isRetryReplayRunning = false;
+
+function getTelegramRetryQueue(): TelegramRetryQueueItem[] {
+  try {
+    if (fs.existsSync(TELEGRAM_RETRY_QUEUE_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(TELEGRAM_RETRY_QUEUE_PATH, "utf-8"));
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch (e) {
+    console.warn("[Telegram Retry Queue] Could not read retry queue:", e);
+  }
+  return [];
+}
+
+function saveTelegramRetryQueue(items: TelegramRetryQueueItem[]) {
+  try {
+    fs.writeFileSync(TELEGRAM_RETRY_QUEUE_PATH, JSON.stringify(items.slice(0, 50), null, 2), "utf-8");
+  } catch (e) {
+    console.warn("[Telegram Retry Queue] Could not save retry queue:", e);
+  }
+}
+
+function removeRetryQueueItem(taskId?: string, filePath?: string) {
+  const existing = getTelegramRetryQueue();
+  const next = existing.filter((item) => {
+    if (taskId && item.taskId === taskId) return false;
+    if (filePath && item.filePath === filePath) return false;
+    return true;
+  });
+  if (next.length !== existing.length) {
+    saveTelegramRetryQueue(next);
+  }
+}
+
+async function probeVideoHeightAsync(filePath: string): Promise<number | null> {
+  return new Promise((resolve) => {
+    try {
+      const proc = spawn("ffprobe", [
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=height",
+        "-of", "csv=p=0",
+        filePath,
+      ]);
+      let out = "";
+      const timer = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch {}
+        resolve(null);
+      }, 6000);
+      proc.stdout.on("data", (d) => { out += String(d); });
+      proc.on("error", () => { clearTimeout(timer); resolve(null); });
+      proc.on("close", () => {
+        clearTimeout(timer);
+        const h = parseInt(out.trim().split(/\s+/)[0] || "", 10);
+        resolve(Number.isFinite(h) && h > 0 ? h : null);
+      });
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function prepareCompactTelegramVideoCopy(params: {
+  sourcePath: string;
+  targetQuality: string;
+  isAudio: boolean;
+  task?: ActiveTask;
+}): Promise<{ uploadPath: string; tempCopyPath: string | null; compactApplied: boolean; note?: string }> {
+  const isAlreadyCompact = path.basename(params.sourcePath).startsWith("tg_compact_");
+  const sourceHeight = params.isAudio || isAlreadyCompact
+    ? null
+    : await probeVideoHeightAsync(params.sourcePath);
+
+  const plan = planCompactTelegramTranscode({
+    filePath: params.sourcePath,
+    sourceHeight,
+    targetQuality: params.targetQuality,
+    isAudio: params.isAudio,
+    alreadyTranscodedCopy: isAlreadyCompact,
+  });
+
+  if (!plan.shouldTranscode) {
+    return { uploadPath: params.sourcePath, tempCopyPath: null, compactApplied: false, note: plan.reason };
+  }
+
+  if (!fs.existsSync(TEMP_DIR)) {
+    fs.mkdirSync(TEMP_DIR, { recursive: true });
+  }
+  const outPath = path.join(
+    TEMP_DIR,
+    `tg_compact_${plan.targetHeight}p_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.mp4`
+  );
+
+  if (params.task) {
+    (params.task as any).telegramSpeed = `Creating compact ${plan.targetHeight}p copy (HD kept locally)...`;
+    (params.task as any).telegramProgress = 3;
+  }
+
+  const ok = await new Promise<boolean>((resolve) => {
+    try {
+      const proc = spawn("ffmpeg", [...plan.ffmpegArgs, outPath]);
+      const timer = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch {}
+        resolve(false);
+      }, 120000);
+      proc.on("error", () => { clearTimeout(timer); resolve(false); });
+      proc.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code === 0 && fs.existsSync(outPath));
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+
+  if (!ok) {
+    try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch {}
+    return {
+      uploadPath: params.sourcePath,
+      tempCopyPath: null,
+      compactApplied: false,
+      note: "Compact transcode failed; falling back to original file.",
+    };
+  }
+
+  return {
+    uploadPath: outPath,
+    tempCopyPath: outPath,
+    compactApplied: true,
+    note: plan.reason,
+  };
+}
+
+async function replayPendingTelegramRetries(options?: {
+  reason?: string;
+  onlyId?: string;
+  includeAuthBlocked?: boolean;
+}): Promise<{ attempted: number; succeeded: number; failed: number; removedMissing: number }> {
+  if (isRetryReplayRunning) {
+    return { attempted: 0, succeeded: 0, failed: 0, removedMissing: 0 };
+  }
+  const cfg = getSavedTelegramConfig();
+  if (!cfg.botToken || cfg.botPaused) {
+    return { attempted: 0, succeeded: 0, failed: 0, removedMissing: 0 };
+  }
+
+  const queue = getTelegramRetryQueue();
+  if (queue.length === 0) {
+    return { attempted: 0, succeeded: 0, failed: 0, removedMissing: 0 };
+  }
+
+  isRetryReplayRunning = true;
+  let attempted = 0;
+  let succeeded = 0;
+  let failed = 0;
+  let removedMissing = 0;
+  const nowMs = Date.now();
+
+  try {
+    const candidates = queue.filter((item) => {
+      if (options?.onlyId) return item.id === options.onlyId;
+      if (item.attempts >= item.maxAttempts && !options?.includeAuthBlocked) return false;
+      if (item.reasonCategory === "auth_expired") return Boolean(options?.includeAuthBlocked);
+      if (item.reasonCategory === "network") {
+        if (options?.includeAuthBlocked) return true;
+        const nextMs = Date.parse(item.nextRetryAt) || 0;
+        return nextMs <= nowMs;
+      }
+      return Boolean(options?.onlyId);
+    });
+
+    for (const item of candidates) {
+      if (!item.filePath || !fs.existsSync(item.filePath)) {
+        removeRetryQueueItem(item.taskId, item.filePath);
+        removedMissing++;
+        continue;
+      }
+      attempted++;
+      const existingTask = item.taskId ? activeTasks.get(item.taskId) : undefined;
+      console.log(`[Telegram Auto-Retry] Replaying "${item.title}" (reason: ${options?.reason || "scheduled"})...`);
+      const res = await broadcastMediaFileToTelegramChannels({
+        filePath: item.filePath,
+        caption: item.caption || item.title,
+        targetChats: item.targetChats,
+        task: existingTask,
+        targetQuality: item.targetQuality,
+        isRetryAttempt: true,
+      });
+      if (res.success) {
+        succeeded++;
+        removeRetryQueueItem(item.taskId, item.filePath);
+      } else {
+        failed++;
+      }
+    }
+  } finally {
+    isRetryReplayRunning = false;
+  }
+
+  return { attempted, succeeded, failed, removedMissing };
+}
+
 const ongoingTelegramBroadcasts = new Map<string, Promise<BroadcastMediaResult>>();
 
 async function broadcastMediaFileToTelegramChannels(opts: {
@@ -7048,13 +7714,34 @@ async function broadcastMediaFileToTelegramChannels(opts: {
   token?: string;
   localApiServerUrl?: string;
   task?: ActiveTask;
+  targetQuality?: string;
+  isRetryAttempt?: boolean;
 }): Promise<BroadcastMediaResult> {
   const cfg = getSavedTelegramConfig();
   const token = opts.token || cfg.botToken;
-  const targets = getTargetChannelList(cfg, opts.targetChats);
+  const enabledPool = getTargetChannelList(cfg);
+  const explicitSanitized = Array.isArray(opts.targetChats)
+    ? opts.targetChats.map((c) => sanitizeTelegramChatId(c)).filter(Boolean)
+    : undefined;
+  const resolved = resolveEffectiveTargetChannels({
+    mode: cfg.channelDistributionMode,
+    enabledChannels: enabledPool,
+    explicitTargets: explicitSanitized && explicitSanitized.length > 0 ? explicitSanitized : undefined,
+    lastRoundRobinIndex: cfg.lastChannelRoundRobinIndex,
+    fallbackChannel: cfg.chatId || "@FluxLoad",
+  });
+  const targets = resolved.targets;
+  if (resolved.usedRoundRobin) {
+    cfg.lastChannelRoundRobinIndex = resolved.nextRoundRobinIndex;
+    writeTelegramConfig(cfg);
+  }
   const task = opts.task;
 
-  console.log(`[Telegram Multi-Channel Broadcast] Simultaneous broadcast to ${targets.length} channel(s):`, targets.join(", "));
+  console.log(
+    resolved.usedRoundRobin
+      ? `[Telegram 1-Channel-1-Video] Posting 1 video to ${targets[0]} (next in rotation: ${resolved.nextChannelAfterThis || targets[0]})`
+      : `[Telegram Multi-Channel Broadcast] Posting to ${targets.length} channel(s): ${targets.join(", ")}`
+  );
 
   const results: Array<{
     targetChat: string;
@@ -7085,12 +7772,27 @@ async function broadcastMediaFileToTelegramChannels(opts: {
     };
   }
 
-  const stats = fs.statSync(diskFile);
+  const originalExt = path.extname(diskFile).toLowerCase();
+  const isAudio = [".mp3", ".m4a", ".wav", ".flac", ".ogg"].includes(originalExt);
+  const desiredUploadQuality = normalizeAutoDomainQuality(
+    opts.targetQuality || cfg.autoUploadQuality,
+    "360p"
+  );
+
+  // Keep user's local HD file intact; create a temporary compact copy (e.g. 360p) when needed for Telegram
+  const prepared = await prepareCompactTelegramVideoCopy({
+    sourcePath: diskFile,
+    targetQuality: desiredUploadQuality,
+    isAudio,
+    task,
+  });
+  const activeUploadFile = prepared.uploadPath;
+  const tempCompactFile = prepared.tempCopyPath;
+
+  const stats = fs.statSync(activeUploadFile);
   const sizeMb = stats.size / (1024 * 1024);
   const sizeGb = stats.size / (1024 * 1024 * 1024);
   const formattedSize = sizeGb >= 1.0 ? `${sizeGb.toFixed(2)} GB` : `${sizeMb.toFixed(1)} MB`;
-  const ext = path.extname(diskFile).toLowerCase();
-  const isAudio = [".mp3", ".m4a", ".wav", ".flac", ".ogg"].includes(ext);
   const filename = path.basename(diskFile);
   const postCaption = (opts.caption || filename).slice(0, 1000);
   const targetBaseUrl = (opts.localApiServerUrl || cfg.localApiServerUrl || "").trim() || "https://api.telegram.org";
@@ -7101,17 +7803,20 @@ async function broadcastMediaFileToTelegramChannels(opts: {
     (task as any).telegramTotalBytes = stats.size;
     (task as any).telegramUploadedBytes = 0;
     (task as any).telegramProgress = 5;
-    (task as any).telegramSpeed = "Connecting to Telegram...";
+    (task as any).telegramSpeed = prepared.compactApplied
+      ? `Uploading compact ${desiredUploadQuality} copy (HD kept locally)...`
+      : "Connecting to Telegram...";
     (task as any).telegramEta = "Calculating...";
   }
 
   const directUploadLimitBytes = cfg?.localApiServerUrl ? 2000 * 1024 * 1024 : 50 * 1024 * 1024;
   const overallStartTime = Date.now();
 
+  try {
   if (stats.size <= directUploadLimitBytes) {
     // Single file engine with rapid Telegram file_id propagation to all channels
     let cachedFileId: string | undefined;
-    const fileBuffer = fs.readFileSync(diskFile);
+    const fileBuffer = fs.readFileSync(activeUploadFile);
 
     for (let targetIdx = 0; targetIdx < targets.length; targetIdx++) {
       const chatId = targets[targetIdx];
@@ -7347,14 +8052,14 @@ async function broadcastMediaFileToTelegramChannels(opts: {
       }
       let duration = 300;
       try {
-        const durRaw = execSync(`ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${diskFile}"`).toString().trim();
+        const durRaw = execSync(`ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "${activeUploadFile}"`).toString().trim();
         duration = parseFloat(durRaw) || 300;
       } catch {}
 
       const numParts = Math.max(2, Math.ceil(stats.size / (45 * 1024 * 1024)));
       const segmentSeconds = Math.ceil(duration / numParts);
 
-      execSync(`ffmpeg -y -i "${diskFile}" -c copy -f segment -segment_time ${segmentSeconds} -reset_timestamps 1 "${outPattern}"`, { timeout: 35000 });
+      execSync(`ffmpeg -y -i "${activeUploadFile}" -c copy -f segment -segment_time ${segmentSeconds} -reset_timestamps 1 "${outPattern}"`, { timeout: 35000 });
 
       createdParts = fs.readdirSync(TEMP_DIR)
         .filter(f => f.startsWith(cleanPrefix) && f.endsWith(".mp4"))
@@ -7635,7 +8340,9 @@ async function broadcastMediaFileToTelegramChannels(opts: {
 
   let message = "";
   if (successes.length === targets.length) {
-    message = `সফলভাবে ${targets.length}টি টেলিগ্রাম চ্যানেলে (${targets.join(", ")}) একযোগে আপলোড সম্পন্ন হয়েছে!`;
+    message = targets.length === 1
+      ? `সফলভাবে 1টি চ্যানেলে (${targets[0]}) পোস্ট সম্পন্ন হয়েছে!`
+      : `সফলভাবে ${targets.length}টি টেলিগ্রাম চ্যানেলে (${targets.join(", ")}) একযোগে আপলোড সম্পন্ন হয়েছে!`;
   } else if (successes.length > 0) {
     message = `${targets.length}টির মধ্যে ${successes.length}টি চ্যানেলে আপলোড সম্পন্ন হয়েছে (${successes.map(s => s.targetChat).join(", ")})।`;
   } else {
@@ -7667,6 +8374,30 @@ async function broadcastMediaFileToTelegramChannels(opts: {
     }
   }
 
+  // Persist failed auto-retryable uploads (skip synthetic test clips)
+  const isSyntheticTest = Boolean(task?.id && task.id.startsWith("autoupload_test_"));
+  if (!isSyntheticTest) {
+    if (successes.length > 0) {
+      removeRetryQueueItem(task?.id, diskFile);
+    } else if (fails.length > 0) {
+      const primaryErr = fails[0]?.error || message;
+      const errCategory = classifyRetryError(primaryErr);
+      if (isAutoRetryableOnRecovery(errCategory)) {
+        const updatedQueue = upsertRetryQueueItem(getTelegramRetryQueue(), {
+          taskId: task?.id,
+          title: task?.title || postCaption,
+          filePath: diskFile,
+          targetChats: targets,
+          targetQuality: desiredUploadQuality,
+          caption: opts.caption || task?.title || postCaption,
+          error: primaryErr,
+          isCompactCopy: prepared.compactApplied,
+        });
+        saveTelegramRetryQueue(updatedQueue);
+      }
+    }
+  }
+
   return {
     success: successes.length > 0,
     totalTargets: targets.length,
@@ -7676,10 +8407,17 @@ async function broadcastMediaFileToTelegramChannels(opts: {
     channelPostUrl: postUrls[0] || "",
     formattedSize,
     results,
-    message,
+    message: prepared.compactApplied && successes.length > 0
+      ? `${message} (Sent compact ${desiredUploadQuality} copy · HD kept locally)`
+      : message,
     botNeedsAdmin: anyNeedsAdmin,
     adminAddUrl: `https://t.me/${cfg.botUsername || "black_world722_bot"}?startchannel=true`,
   };
+  } finally {
+    if (tempCompactFile && fs.existsSync(tempCompactFile)) {
+      try { fs.unlinkSync(tempCompactFile); } catch {}
+    }
+  }
 }
 
 // ==============================================================
@@ -7775,10 +8513,19 @@ function enqueueTelegramUpload(
       });
     }
 
-    // Prevent duplicate queue entries
+    // Prevent duplicate queue entries without leaving callers hanging
     const alreadyQueued = telegramQueue.some(q => q.task.id === task.id);
     if (alreadyQueued) {
-      return;
+      return resolve({
+        success: false,
+        totalTargets: targetChats?.length || 1,
+        successCount: 0,
+        failedCount: 0,
+        channelPostUrl: "",
+        channelPostUrls: [],
+        results: [],
+        message: "Already queued for Telegram upload.",
+      });
     }
 
     task.telegramUploading = true;
@@ -8043,6 +8790,9 @@ app.get("/api/telegram/config", (req, res) => {
     maxUploadGb: cfg.maxUploadGb || 10,
     uploadDeliveryMode: cfg.uploadDeliveryMode || "smart_10gb",
     localApiServerUrl: cfg.localApiServerUrl || "",
+    autoUploadQuality: normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p"),
+    channelDistributionMode: normalizeChannelDistributionMode(cfg.channelDistributionMode, "one_per_channel"),
+    nextTargetChannel: pickNextRoundRobinChannel(getTargetChannelList(cfg), cfg.lastChannelRoundRobinIndex)?.targetChat || "@FluxLoad",
     officialChannelUrl: "https://t.me/FluxLoad",
   });
 });
@@ -8396,15 +9146,26 @@ app.post("/api/telegram/config", async (req, res) => {
       });
     }
 
+    // Valid token verified — automatically replay any queued failed uploads waiting on auth/network recovery
+    setTimeout(() => {
+      replayPendingTelegramRetries({ reason: "token_reconnected", includeAuthBlocked: true }).catch((err) => {
+        console.warn("[Telegram Auto-Retry] Replay on reconnect warning:", err?.message || err);
+      });
+    }, 300);
+
+    const pendingRetryCount = getTelegramRetryQueue().length;
     safeJson(res, 200, {
       success: true,
       saved: true,
-      message: `Successfully connected bot @${botUsername} to channel "${channelTitle}"! All data saved.`,
+      message: pendingRetryCount > 0
+        ? `Connected @${botUsername} to "${channelTitle}"! Auto-retrying ${pendingRetryCount} pending upload(s).`
+        : `Successfully connected bot @${botUsername} to channel "${channelTitle}"! All data saved.`,
       channelTitle,
       botUsername,
       chatId: cleanChatId,
       maxUploadGb: newCfg.maxUploadGb,
       uploadDeliveryMode: newCfg.uploadDeliveryMode,
+      pendingRetryCount,
     });
   } catch (err: any) {
     // If forceSave is requested or network failure, still save if token & chat look plausible
@@ -8499,7 +9260,7 @@ app.post("/api/telegram/test", async (req, res) => {
 // POST /api/telegram/send (Send video/audio to Telegram Channels - Supports Multi-Channel Broadcast & 10GB Ultra Files)
 app.post("/api/telegram/send", async (req, res) => {
   const saved = getSavedTelegramConfig();
-  const { taskId, filePath, downloadUrl, caption, customChatId, targetChats } = req.body || {};
+  const { taskId, filePath, downloadUrl, caption, customChatId, targetChats, isAutoPost } = req.body || {};
 
   // Resolve effective task ID
   let resolvedId = taskId;
@@ -8516,6 +9277,25 @@ app.post("/api/telegram/send", async (req, res) => {
     targetTask = activeTasks.get(resolvedId)!;
     diskFile = targetTask.filepath || targetTask.filePath || "";
     taskTitle = targetTask.title || targetTask.filename || "";
+  }
+
+  if (isAutoPost) {
+    const allowAuto = shouldAutoPostTaskToTelegram({
+      botPaused: Boolean(saved.botPaused),
+      globalAutoSend: saved.autoSend !== false,
+      forceTelegramBroadcast: Boolean(targetTask && (targetTask as any).forceTelegramBroadcast),
+      skipTelegramBroadcast: Boolean(targetTask && (targetTask as any).skipTelegramBroadcast),
+    });
+    if (!allowAuto) {
+      return safeJson(res, 200, {
+        success: false,
+        skipped: true,
+        reason: saved.botPaused ? "bot_paused" : "auto_send_disabled",
+        message: saved.botPaused
+          ? "Telegram bot is currently paused."
+          : "Auto Telegram upload is turned off.",
+      });
+    }
   }
 
   if (targetTask?.telegramUploadDone && targetTask.telegramPostUrl) {
@@ -8546,9 +9326,15 @@ app.post("/api/telegram/send", async (req, res) => {
     return safeJson(res, 404, { error: "Media file not found on server or expired. Please re-download the video." });
   }
 
-  const targets = (Array.isArray(targetChats) && targetChats.length > 0)
+  const taskCustomTargets = Array.isArray((targetTask as any)?.customTelegramTargets) && (targetTask as any).customTelegramTargets.length > 0
+    ? (targetTask as any).customTelegramTargets
+    : undefined;
+  const effectiveMode = normalizeChannelDistributionMode(saved.channelDistributionMode, "one_per_channel");
+  const targets = isAutoPost && effectiveMode === "one_per_channel"
+    ? taskCustomTargets
+    : (Array.isArray(targetChats) && targetChats.length > 0)
     ? targetChats
-    : (customChatId ? [customChatId] : undefined);
+    : (customChatId ? [customChatId] : taskCustomTargets);
 
   if (resolvedId && targetTask) {
     if (targetTask.telegramUploadDone && targetTask.telegramPostUrl) {
@@ -8561,6 +9347,21 @@ app.post("/api/telegram/send", async (req, res) => {
         successCount: (targetTask as any).telegramSuccessCount || saved.channels?.length || 1,
         results: (targetTask as any).telegramChannels || [],
         message: (targetTask as any).telegramMessage || `ভিডিওটি ইতিমধ্যে সকল টেলিগ্রাম চ্যানেলে সফলভাবে আপলোড সম্পন্ন হয়েছে!`,
+      });
+    }
+
+    const alreadyInQueueOrActive =
+      targetTask.telegramUploading ||
+      ongoingTelegramBroadcasts.has(resolvedId) ||
+      telegramQueue.some((q) => q.task.id === resolvedId);
+
+    if (alreadyInQueueOrActive) {
+      return safeJson(res, 200, {
+        success: true,
+        started: true,
+        status: targetTask.telegramStatus || "uploading",
+        taskId: resolvedId,
+        message: "সকল টেলিগ্রাম চ্যানেলে ব্রডকাস্ট আপলোড ইতিমধ্যে চলমান রয়েছে।",
       });
     }
 
@@ -9109,12 +9910,29 @@ app.get("/api/bot/overview", async (req, res) => {
   const history = fullHistory.slice(0, 50);
   const analytics = computeTelegramDeliveryAnalytics(fullHistory, channels, 14);
 
+  const retryQueue = getTelegramRetryQueue();
+  const retrySummary = summarizeRetryQueue(retryQueue);
+  const authBlocked = !cfg.botToken || isTokenExpiredError(errorMsg);
+
   safeJson(res, 200, {
     success: true,
     configured: Boolean(cfg.botToken),
     healthy: isApiReachable && floodWaitSeconds === 0,
     pingMs: Math.max(1, pingMs),
     gatewayUrl: (cfg.localApiServerUrl && cfg.localApiServerUrl.trim()) || "https://api.telegram.org",
+    authIssue: authBlocked
+      ? {
+          isAuthBlocked: true,
+          errorMessage: errorMsg || "No @BotFather token configured.",
+          guidanceSteps: getTokenReconnectGuidance(botProfile?.username || cfg.botUsername),
+        }
+      : {
+          isAuthBlocked: false,
+          errorMessage: null,
+          guidanceSteps: [],
+        },
+    retryQueue,
+    retrySummary,
     config: {
       botTokenMasked: getMaskedToken(cfg.botToken),
       botUsername: botProfile?.username || cfg.botUsername || "black_world722_bot",
@@ -9129,6 +9947,8 @@ app.get("/api/bot/overview", async (req, res) => {
       uploadDeliveryMode: cfg.uploadDeliveryMode || "smart_10gb",
       localApiServerUrl: cfg.localApiServerUrl || "",
       autoUploadQuality: normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p"),
+      channelDistributionMode: normalizeChannelDistributionMode(cfg.channelDistributionMode, "one_per_channel"),
+      nextTargetChannel: pickNextRoundRobinChannel(getTargetChannelList(cfg), cfg.lastChannelRoundRobinIndex)?.targetChat || "@FluxLoad",
     },
     botProfile: botProfile || { username: cfg.botUsername || "black_world722_bot", firstName: "FluxLoad Bot" },
     webhookInfo,
@@ -9356,6 +10176,11 @@ function computeTelegramDeliveryAnalytics(
     };
   });
 
+  const trend = buildTelegramTrendSeries(
+    Array.from(dayBuckets.values()),
+    getTelegramSubscriberHistory()
+  );
+
   return {
     rangeDays: rangeDays || 0,
     summary: {
@@ -9368,8 +10193,9 @@ function computeTelegramDeliveryAnalytics(
       avgDurationSeconds: durationCount > 0 ? Math.round(durationSum / durationCount) : 0,
       avgSpeedMbps: speedCount > 0 ? Number((speedSum / speedCount).toFixed(1)) : 0,
     },
+    subscriberStats: trend.subscriberStats,
     byChannel,
-    dailySeries: Array.from(dayBuckets.values()),
+    dailySeries: trend.series,
     failureBreakdown,
     recentDeliveries,
   };
@@ -9387,6 +10213,59 @@ app.get("/api/bot/analytics", (req, res) => {
   safeJson(res, 200, { success: true, analytics });
 });
 
+// POST /api/bot/analytics/sync-subscribers (Query real Telegram getChatMemberCount and store daily snapshot)
+app.post("/api/bot/analytics/sync-subscribers", async (req, res) => {
+  const cfg = getSavedTelegramConfig();
+  const channels = (cfg.channels && Array.isArray(cfg.channels) && cfg.channels.length > 0)
+    ? cfg.channels
+    : [{ chatId: "@FluxLoad", channelTitle: "FluxLoad (Official)", enabled: true }];
+  const activeChannels = channels.filter((c) => c.enabled !== false);
+  const targets = activeChannels.length > 0 ? activeChannels : channels;
+  const daysParam = String(req.body?.days || "14");
+  const rangeDays = daysParam === "all" ? null : Math.max(1, Math.min(90, parseInt(daysParam, 10) || 14));
+
+  const byChannel: Record<string, number> = {};
+  let syncedChannels = 0;
+  let lastError: string | undefined;
+
+  for (const ch of targets) {
+    const token = ch.botToken || cfg.botToken;
+    if (!token) {
+      lastError = "Bot token not configured.";
+      continue;
+    }
+    try {
+      const countData = await telegramBotApiCall(
+        token,
+        "getChatMemberCount",
+        { chat_id: ch.chatId },
+        cfg.localApiServerUrl,
+        5000
+      );
+      if (countData?.ok && typeof countData.result === "number") {
+        byChannel[ch.chatId] = Number(countData.result);
+        syncedChannels++;
+      } else {
+        lastError = countData?.description || lastError || "Failed to fetch channel subscriber count";
+      }
+    } catch (err: any) {
+      lastError = err?.message || lastError || "Network error querying Telegram";
+    }
+  }
+
+  const snapshot = upsertDailySubscriberSnapshot(byChannel);
+  const analytics = computeTelegramDeliveryAnalytics(getTelegramHistory(), channels, rangeDays);
+
+  return safeJson(res, 200, {
+    success: syncedChannels > 0,
+    syncedChannels,
+    totalChannels: targets.length,
+    snapshot,
+    error: syncedChannels > 0 ? undefined : (lastError || "Could not retrieve subscriber count from Telegram."),
+    analytics,
+  });
+});
+
 // GET /api/bot/server-files (List completed media files in server cache ready to post via bot)
 app.get("/api/bot/server-files", (req, res) => {
   try {
@@ -9396,7 +10275,7 @@ app.get("/api/bot/server-files", (req, res) => {
     const allowedExts = new Set([".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".wav", ".flac", ".ogg"]);
     const entries = fs.readdirSync(TEMP_DIR)
       .filter((name) => {
-        if (name.startsWith("tg_split_") || name.includes(".part") || name.endsWith(".ytdl")) return false;
+        if (name.startsWith("tg_split_") || name.startsWith("wm_sticker_") || name.includes(".part") || name.endsWith(".ytdl")) return false;
         const ext = path.extname(name).toLowerCase();
         return allowedExts.has(ext);
       })
@@ -9404,12 +10283,14 @@ app.get("/api/bot/server-files", (req, res) => {
         const full = path.join(TEMP_DIR, name);
         const st = fs.statSync(full);
         const ext = path.extname(name).toLowerCase();
+        const mediaType = [".mp3", ".m4a", ".wav", ".flac", ".ogg"].includes(ext) ? "audio" : "video";
         return {
           filename: name,
           sizeBytes: st.size,
           formattedSize: formatBytesCompact(st.size),
           modifiedAt: st.mtime.toISOString(),
-          mediaType: [".mp3", ".m4a", ".wav", ".flac", ".ogg"].includes(ext) ? "audio" : "video",
+          mediaType,
+          streamUrl: `/api/media/server-preview?filename=${encodeURIComponent(name)}`,
         };
       })
       .filter((f) => f.sizeBytes > 1024)
@@ -9714,6 +10595,7 @@ app.post("/api/bot/master-switch", async (req, res) => {
     uploadDeliveryMode,
     localApiServerUrl,
     autoUploadQuality,
+    channelDistributionMode,
   } = req.body || {};
 
   if (botPaused !== undefined) cfg.botPaused = Boolean(botPaused);
@@ -9726,6 +10608,9 @@ app.post("/api/bot/master-switch", async (req, res) => {
   if (localApiServerUrl !== undefined) cfg.localApiServerUrl = String(localApiServerUrl).trim();
   if (autoUploadQuality !== undefined) {
     cfg.autoUploadQuality = normalizeAutoDomainQuality(autoUploadQuality, "360p");
+  }
+  if (channelDistributionMode !== undefined) {
+    cfg.channelDistributionMode = normalizeChannelDistributionMode(channelDistributionMode, "one_per_channel");
   }
 
   if (botCommandsPollingEnabled !== undefined) {
@@ -9757,6 +10642,10 @@ app.post("/api/bot/master-switch", async (req, res) => {
   }
 
   writeTelegramConfig(cfg);
+  const nextTargetChannel = pickNextRoundRobinChannel(
+    getTargetChannelList(cfg),
+    cfg.lastChannelRoundRobinIndex
+  )?.targetChat || "@FluxLoad";
   return safeJson(res, 200, {
     success: true,
     botPaused: Boolean(cfg.botPaused),
@@ -9767,6 +10656,8 @@ app.post("/api/bot/master-switch", async (req, res) => {
     uploadDeliveryMode: cfg.uploadDeliveryMode || "smart_10gb",
     localApiServerUrl: cfg.localApiServerUrl || "",
     autoUploadQuality: normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p"),
+    channelDistributionMode: normalizeChannelDistributionMode(cfg.channelDistributionMode, "one_per_channel"),
+    nextTargetChannel,
     message: cfg.botPaused
       ? "Master Bot Paused — স্বয়ংক্রিয় টেলিগ্রাম আপলোড এবং অটো-ডোমেইন ডাউনলোড সাময়িকভাবে বন্ধ।"
       : "Bot settings updated & active.",
@@ -9864,17 +10755,33 @@ app.post("/api/bot/broadcast-message", async (req, res) => {
 // GET /api/bot/commands (Fetch live slash commands registered with Telegram)
 app.get("/api/bot/commands", async (req, res) => {
   const cfg = getSavedTelegramConfig();
+  const fallbackCommands = Array.isArray(cfg.customCommands) ? cfg.customCommands : [];
   if (!cfg.botToken) {
-    return safeJson(res, 400, { error: "Bot token not configured." });
+    return safeJson(res, 200, {
+      success: true,
+      syncedFromTelegram: false,
+      telegramError: "Bot token not configured.",
+      commands: fallbackCommands,
+    });
   }
   try {
     const data = await telegramBotApiCall(cfg.botToken, "getMyCommands", undefined, cfg.localApiServerUrl, 6000);
     if (!data.ok) {
-      return safeJson(res, 400, { error: data.description || "Failed to fetch commands", commands: cfg.customCommands || [] });
+      return safeJson(res, 200, {
+        success: true,
+        syncedFromTelegram: false,
+        telegramError: data.description || "Failed to fetch commands",
+        commands: fallbackCommands,
+      });
     }
-    return safeJson(res, 200, { success: true, commands: data.result || [] });
+    return safeJson(res, 200, { success: true, syncedFromTelegram: true, commands: data.result || [] });
   } catch (err: any) {
-    return safeJson(res, 500, { error: err.message, commands: cfg.customCommands || [] });
+    return safeJson(res, 200, {
+      success: true,
+      syncedFromTelegram: false,
+      telegramError: err?.message || "Failed to reach Telegram API",
+      commands: fallbackCommands,
+    });
   }
 });
 
@@ -10037,6 +10944,7 @@ const handleIncomingWebhookUpdate = async (req: express.Request, res: express.Re
   safeJson(res, 200, { ok: true });
 
   if (update && typeof update === "object") {
+    recordBotUsersFromUpdates([update], "webhook");
     processTelegramBotUpdate(update, cfg).catch((err: any) => {
       botCommandListenerState.lastError = err?.message || "Webhook update processing error";
     });
@@ -10409,8 +11317,639 @@ app.post("/api/bot/check-channel-admin", async (req, res) => {
     }
   }
 
+  const byChannelCounts: Record<string, number> = {};
+  for (const c of checks) {
+    if (typeof c.membersCount === "number" && c.membersCount >= 0) {
+      byChannelCounts[c.chatId] = c.membersCount;
+    }
+  }
+  upsertDailySubscriberSnapshot(byChannelCounts);
+
   writeTelegramConfig(cfg);
   return safeJson(res, 200, { success: true, checks });
+});
+
+// POST /api/bot/scan-token (Scan a @BotFather token or saved token to inspect bot info, profile, webhook, commands & channel permissions)
+app.post("/api/bot/scan-token", async (req, res) => {
+  const startTime = Date.now();
+  const cfg = getSavedTelegramConfig();
+  const rawInputToken = typeof req.body?.botToken === "string" ? req.body.botToken.trim() : "";
+  const saveIfValid = Boolean(req.body?.saveIfValid);
+  const includeChannels = req.body?.includeChannels !== false;
+  const localApiUrl =
+    typeof req.body?.localApiServerUrl === "string" && req.body.localApiServerUrl.trim()
+      ? req.body.localApiServerUrl.trim()
+      : cfg.localApiServerUrl;
+
+  const usingSavedToken = !rawInputToken;
+  const candidateToken = rawInputToken || cfg.botToken || "";
+  const tokenMeta = parseBotTokenFormat(candidateToken);
+  const scannedAt = new Date().toISOString();
+
+  const channelsConfig =
+    cfg.channels && cfg.channels.length > 0
+      ? cfg.channels
+      : [{ chatId: "@FluxLoad", channelTitle: "FluxLoad (Official)", enabled: true }];
+
+  if (!tokenMeta.validFormat) {
+    const emptyChannels: ScannedBotChannelItem[] = channelsConfig.map((c) => ({
+      chatId: c.chatId,
+      channelTitle: c.channelTitle || c.chatId,
+      reachable: false,
+      status: "unscanned",
+      isAdministrator: false,
+      canPostMessages: false,
+      canEditMessages: false,
+      canDeleteMessages: false,
+      membersCount: null,
+      error: "Skipped (invalid token format)",
+    }));
+    return safeJson(res, 200, {
+      success: false,
+      tokenValid: false,
+      saved: false,
+      source: usingSavedToken ? "saved" : "input",
+      scannedAt,
+      pingMs: Date.now() - startTime,
+      tokenMeta: {
+        validFormat: tokenMeta.validFormat,
+        botId: tokenMeta.botId,
+        maskedToken: tokenMeta.maskedToken,
+        error: tokenMeta.error,
+      },
+      telegramError: tokenMeta.error || "Invalid @BotFather token format.",
+      botInfo: null,
+      profile: null,
+      webhook: null,
+      defaultAdminRights: null,
+      commands: [],
+      channels: emptyChannels,
+      admins: [],
+      users: usingSavedToken ? getSavedBotUsers() : [],
+      summary: buildBotScanSummary({
+        tokenValid: false,
+        botId: tokenMeta.botId,
+        username: null,
+        commandsCount: 0,
+        webhookUrl: null,
+        pendingUpdates: 0,
+        channels: emptyChannels,
+      }),
+    });
+  }
+
+  const scanToken = tokenMeta.cleanToken;
+
+  try {
+    const meData = await telegramBotApiCall(scanToken, "getMe", undefined, localApiUrl, 6000);
+    const pingMs = Date.now() - startTime;
+
+    if (!meData?.ok || !meData?.result) {
+      const tgErr = meData?.description || "Unauthorized or rejected by Telegram API";
+      const unscannedChannels: ScannedBotChannelItem[] = channelsConfig.map((c) => ({
+        chatId: c.chatId,
+        channelTitle: c.channelTitle || c.chatId,
+        reachable: false,
+        status: "unauthorized",
+        isAdministrator: false,
+        canPostMessages: false,
+        canEditMessages: false,
+        canDeleteMessages: false,
+        membersCount: null,
+        error: tgErr,
+      }));
+      return safeJson(res, 200, {
+        success: false,
+        tokenValid: false,
+        saved: false,
+        source: usingSavedToken ? "saved" : "input",
+        scannedAt,
+        pingMs,
+        tokenMeta: {
+          validFormat: true,
+          botId: tokenMeta.botId,
+          maskedToken: tokenMeta.maskedToken,
+        },
+        telegramError: tgErr,
+        botInfo: null,
+        profile: null,
+        webhook: null,
+        defaultAdminRights: null,
+        commands: [],
+        channels: unscannedChannels,
+        admins: [],
+        users: usingSavedToken ? getSavedBotUsers() : [],
+        summary: buildBotScanSummary({
+          tokenValid: false,
+          botId: tokenMeta.botId,
+          username: null,
+          commandsCount: 0,
+          webhookUrl: null,
+          pendingUpdates: 0,
+          channels: unscannedChannels,
+        }),
+      });
+    }
+
+    const me = meData.result;
+    const botId = String(me.id);
+
+    const [nameRes, shortDescRes, descRes, cmdsRes, whRes, rightsRes] = await Promise.allSettled([
+      telegramBotApiCall(scanToken, "getMyName", undefined, localApiUrl, 4500),
+      telegramBotApiCall(scanToken, "getMyShortDescription", undefined, localApiUrl, 4500),
+      telegramBotApiCall(scanToken, "getMyDescription", undefined, localApiUrl, 4500),
+      telegramBotApiCall(scanToken, "getMyCommands", undefined, localApiUrl, 4500),
+      telegramBotApiCall(scanToken, "getWebhookInfo", undefined, localApiUrl, 4500),
+      telegramBotApiCall(
+        scanToken,
+        "getMyDefaultAdministratorRights",
+        { for_channels: true },
+        localApiUrl,
+        4500
+      ),
+    ]);
+
+    const resolvedName =
+      nameRes.status === "fulfilled" && nameRes.value?.ok
+        ? nameRes.value.result?.name || me.first_name || ""
+        : me.first_name || "";
+    const resolvedShortDesc =
+      shortDescRes.status === "fulfilled" && shortDescRes.value?.ok
+        ? shortDescRes.value.result?.short_description || ""
+        : "";
+    const resolvedDesc =
+      descRes.status === "fulfilled" && descRes.value?.ok
+        ? descRes.value.result?.description || ""
+        : "";
+    const resolvedCommands: Array<{ command: string; description: string }> =
+      cmdsRes.status === "fulfilled" && cmdsRes.value?.ok && Array.isArray(cmdsRes.value.result)
+        ? cmdsRes.value.result
+        : [];
+    const webhookRaw =
+      whRes.status === "fulfilled" && whRes.value?.ok ? whRes.value.result : null;
+    const defaultAdminRights =
+      rightsRes.status === "fulfilled" && rightsRes.value?.ok ? rightsRes.value.result : null;
+
+    const channelResults: ScannedBotChannelItem[] = [];
+    const allAdmins: BotAdminMember[] = [];
+    if (includeChannels) {
+      for (const ch of channelsConfig) {
+        try {
+          const [chatRes, memberRes, countRes, adminsRes] = await Promise.all([
+            telegramBotApiCall(scanToken, "getChat", { chat_id: ch.chatId }, localApiUrl, 4500),
+            telegramBotApiCall(
+              scanToken,
+              "getChatMember",
+              { chat_id: ch.chatId, user_id: me.id },
+              localApiUrl,
+              4500
+            ),
+            telegramBotApiCall(
+              scanToken,
+              "getChatMemberCount",
+              { chat_id: ch.chatId },
+              localApiUrl,
+              4500
+            ),
+            telegramBotApiCall(
+              scanToken,
+              "getChatAdministrators",
+              { chat_id: ch.chatId },
+              localApiUrl,
+              4500
+            ),
+          ]);
+
+          const resolvedTitle = chatRes?.ok
+            ? chatRes.result?.title || chatRes.result?.username || ch.channelTitle || ch.chatId
+            : ch.channelTitle || ch.chatId;
+          const m = memberRes?.ok ? memberRes.result : null;
+          const status = m?.status || (chatRes?.ok ? "not_member" : "unreachable");
+          const isAdmin = status === "administrator" || status === "creator";
+          const canPost = Boolean(
+            status === "creator" || (isAdmin && m?.can_post_messages !== false)
+          );
+
+          if (adminsRes?.ok && Array.isArray(adminsRes.result)) {
+            for (const adm of adminsRes.result) {
+              const formattedAdmin = formatTelegramAdminRecord(ch.chatId, resolvedTitle, adm);
+              if (formattedAdmin) allAdmins.push(formattedAdmin);
+            }
+          }
+
+          if (saveIfValid && chatRes?.ok && chatRes.result?.title) {
+            ch.channelTitle = chatRes.result.title;
+          }
+
+          channelResults.push({
+            chatId: ch.chatId,
+            channelTitle: resolvedTitle,
+            type: chatRes?.ok ? chatRes.result?.type : undefined,
+            reachable: Boolean(chatRes?.ok),
+            status,
+            isAdministrator: isAdmin,
+            canPostMessages: canPost,
+            canEditMessages: Boolean(status === "creator" || (isAdmin && m?.can_edit_messages)),
+            canDeleteMessages: Boolean(status === "creator" || (isAdmin && m?.can_delete_messages)),
+            membersCount: countRes?.ok ? Number(countRes.result) : null,
+            error: chatRes?.ok
+              ? memberRes?.ok
+                ? undefined
+                : memberRes?.description
+              : chatRes?.description || "Channel unreachable",
+          });
+        } catch (err: any) {
+          channelResults.push({
+            chatId: ch.chatId,
+            channelTitle: ch.channelTitle || ch.chatId,
+            reachable: false,
+            status: "error",
+            isAdministrator: false,
+            canPostMessages: false,
+            canEditMessages: false,
+            canDeleteMessages: false,
+            membersCount: null,
+            error: err?.message || "Channel scan failed",
+          });
+        }
+      }
+
+      const byChannelCounts: Record<string, number> = {};
+      for (const item of channelResults) {
+        if (typeof item.membersCount === "number" && item.membersCount >= 0) {
+          byChannelCounts[item.chatId] = item.membersCount;
+        }
+      }
+      if (Object.keys(byChannelCounts).length > 0) {
+        upsertDailySubscriberSnapshot(byChannelCounts);
+      }
+    }
+
+    // Safely peek getUpdates when no webhook is active so user can discover recent bot users without consuming updates
+    let discoveredUsers: BotUserRecord[] = usingSavedToken ? getSavedBotUsers() : [];
+    if (!webhookRaw?.url) {
+      try {
+        const updatesRes = await telegramBotApiCall(
+          scanToken,
+          "getUpdates",
+          { limit: 50, timeout: 0 },
+          localApiUrl,
+          4500
+        );
+        if (updatesRes?.ok && Array.isArray(updatesRes.result)) {
+          const fromScan: BotUserRecord[] = [];
+          for (const upd of updatesRes.result) {
+            const u = extractUserFromTelegramUpdate(upd, "update_scan");
+            if (u) fromScan.push(u);
+          }
+          discoveredUsers = mergeBotUsersList(discoveredUsers, fromScan);
+          if ((usingSavedToken || saveIfValid) && fromScan.length > 0) {
+            saveBotUsers(mergeBotUsersList(getSavedBotUsers(), fromScan));
+          }
+        }
+      } catch {}
+    }
+
+    let didSave = false;
+    if (saveIfValid) {
+      cfg.botToken = scanToken;
+      if (me.username) cfg.botUsername = me.username;
+      if (localApiUrl && localApiUrl.trim()) {
+        cfg.localApiServerUrl = localApiUrl.trim();
+      }
+      cfg.channels = channelsConfig;
+      if (resolvedCommands.length > 0) {
+        cfg.customCommands = resolvedCommands;
+      }
+      writeTelegramConfig(cfg);
+      didSave = true;
+    }
+
+    const webhook = webhookRaw
+      ? {
+          url: webhookRaw.url || "",
+          hasCustomCertificate: Boolean(webhookRaw.has_custom_certificate),
+          pendingUpdateCount: Number(webhookRaw.pending_update_count || 0),
+          ipAddress: webhookRaw.ip_address || null,
+          lastErrorMessage: webhookRaw.last_error_message || null,
+          maxConnections: webhookRaw.max_connections || null,
+        }
+      : null;
+
+    return safeJson(res, 200, {
+      success: true,
+      tokenValid: true,
+      saved: didSave,
+      source: usingSavedToken ? "saved" : "input",
+      scannedAt,
+      pingMs: Date.now() - startTime,
+      tokenMeta: {
+        validFormat: true,
+        botId,
+        maskedToken: tokenMeta.maskedToken,
+      },
+      botInfo: {
+        id: me.id,
+        username: me.username || "",
+        firstName: me.first_name || "",
+        isBot: Boolean(me.is_bot),
+        canJoinGroups: Boolean(me.can_join_groups),
+        canReadAllGroupMessages: Boolean(me.can_read_all_group_messages),
+        supportsInlineQueries: Boolean(me.supports_inline_queries),
+        canConnectToBusiness: Boolean(me.can_connect_to_business),
+        hasMainWebApp: Boolean(me.has_main_web_app),
+      },
+      profile: {
+        name: resolvedName,
+        shortDescription: resolvedShortDesc,
+        description: resolvedDesc,
+      },
+      webhook,
+      defaultAdminRights,
+      commands: resolvedCommands,
+      channels: channelResults,
+      admins: allAdmins,
+      users: discoveredUsers,
+      summary: buildBotScanSummary({
+        tokenValid: true,
+        botId,
+        username: me.username || null,
+        commandsCount: resolvedCommands.length,
+        webhookUrl: webhook?.url || null,
+        pendingUpdates: webhook?.pendingUpdateCount || 0,
+        channels: channelResults,
+      }),
+    });
+  } catch (err: any) {
+    return safeJson(res, 200, {
+      success: false,
+      tokenValid: false,
+      saved: false,
+      source: usingSavedToken ? "saved" : "input",
+      scannedAt,
+      pingMs: Date.now() - startTime,
+      tokenMeta: {
+        validFormat: tokenMeta.validFormat,
+        botId: tokenMeta.botId,
+        maskedToken: tokenMeta.maskedToken,
+      },
+      telegramError: err?.message || "Gateway unreachable",
+      botInfo: null,
+      profile: null,
+      webhook: null,
+      defaultAdminRights: null,
+      commands: [],
+      channels: [],
+      admins: [],
+      users: usingSavedToken ? getSavedBotUsers() : [],
+      summary: buildBotScanSummary({
+        tokenValid: false,
+        botId: tokenMeta.botId,
+        username: null,
+        commandsCount: 0,
+        webhookUrl: null,
+        pendingUpdates: 0,
+        channels: [],
+      }),
+    });
+  }
+});
+
+// GET /api/bot/users (List all discovered or manually registered bot users & direct chat recipients)
+app.get("/api/bot/users", (_req, res) => {
+  const users = getSavedBotUsers();
+  return safeJson(res, 200, { success: true, users, total: users.length });
+});
+
+// POST /api/bot/users/add (Manually add a bot user Chat ID or @username so direct SMS can target them)
+app.post("/api/bot/users/add", (req, res) => {
+  const rawChat = String(req.body?.chatId || "").trim();
+  const displayName = String(req.body?.displayName || "").trim();
+  const parsed = parseDirectSmsTargets(rawChat, []);
+  if (parsed.length === 0) {
+    return safeJson(res, 400, { error: "Provide a valid Telegram numeric Chat ID or @username." });
+  }
+
+  const nowIso = new Date().toISOString();
+  const additions: BotUserRecord[] = parsed.map((target) => ({
+    chatId: target,
+    userId: /^-?\d+$/.test(target) ? target : undefined,
+    username: target.startsWith("@") ? target.slice(1) : undefined,
+    displayName: displayName || target,
+    chatType: target.startsWith("-100") ? "channel" : target.startsWith("-") ? "group" : "private",
+    lastSeenAt: nowIso,
+    messageCount: 0,
+    source: "manual",
+  }));
+
+  const merged = mergeBotUsersList(getSavedBotUsers(), additions);
+  saveBotUsers(merged);
+  return safeJson(res, 200, {
+    success: true,
+    users: merged,
+    message: `Added ${additions.length} bot user contact(s).`,
+  });
+});
+
+// DELETE /api/bot/users/:chatId (Remove a saved bot user contact)
+app.delete("/api/bot/users/:chatId", (req, res) => {
+  const target = decodeURIComponent(String(req.params.chatId || "")).trim().toLowerCase();
+  const next = getSavedBotUsers().filter((u) => u.chatId.toLowerCase() !== target);
+  saveBotUsers(next);
+  return safeJson(res, 200, { success: true, users: next });
+});
+
+// POST /api/bot/send-user-sms (Send direct Telegram SMS/message via Bot Token to selected bot users, admins, or chat IDs)
+app.post("/api/bot/send-user-sms", async (req, res) => {
+  const cfg = getSavedTelegramConfig();
+  const rawToken = typeof req.body?.botToken === "string" ? req.body.botToken.trim() : "";
+  const candidateToken = rawToken || cfg.botToken || "";
+  const tokenMeta = parseBotTokenFormat(candidateToken);
+  const localApiUrl =
+    typeof req.body?.localApiServerUrl === "string" && req.body.localApiServerUrl.trim()
+      ? req.body.localApiServerUrl.trim()
+      : cfg.localApiServerUrl;
+
+  if (!tokenMeta.validFormat) {
+    return safeJson(res, 400, {
+      error: tokenMeta.error || "Configure or paste a valid @BotFather bot token before sending bot SMS.",
+    });
+  }
+
+  const text = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+  if (!text) {
+    return safeJson(res, 400, { error: "SMS message text cannot be empty." });
+  }
+
+  const selectedTargets = Array.isArray(req.body?.targets) ? req.body.targets.map(String) : [];
+  const rawTargets = typeof req.body?.rawTargets === "string" ? req.body.rawTargets : "";
+  const sendToAllKnownUsers = Boolean(req.body?.sendToAllKnownUsers);
+
+  const knownUserIds = sendToAllKnownUsers ? getSavedBotUsers().map((u) => u.chatId) : [];
+  const recipients = parseDirectSmsTargets(rawTargets, [...selectedTargets, ...knownUserIds]);
+
+  if (recipients.length === 0) {
+    return safeJson(res, 400, {
+      error: "Select at least one bot user/admin or enter a Telegram Chat ID or @username.",
+    });
+  }
+
+  const parseMode = req.body?.parseMode === "MarkdownV2" || req.body?.parseMode === "Plain" ? req.body.parseMode : "HTML";
+  const disableNotification = Boolean(req.body?.disableNotification);
+  const disableWebPagePreview = req.body?.disableWebPagePreview !== false;
+  const buttonText = typeof req.body?.buttonText === "string" ? req.body.buttonText.trim() : "";
+  const buttonUrl = typeof req.body?.buttonUrl === "string" ? req.body.buttonUrl.trim() : "";
+
+  const replyMarkup =
+    buttonText && buttonUrl && /^https?:\/\//i.test(buttonUrl)
+      ? { inline_keyboard: [[{ text: buttonText, url: buttonUrl }]] }
+      : undefined;
+
+  const activeToken = tokenMeta.cleanToken;
+  const savedUsers = getSavedBotUsers();
+  const results: Array<{
+    chatId: string;
+    label: string;
+    success: boolean;
+    messageId?: number;
+    latencyMs: number;
+    error?: string;
+  }> = [];
+
+  for (const chatId of recipients) {
+    const known = savedUsers.find((u) => u.chatId.toLowerCase() === chatId.toLowerCase());
+    const label = known?.displayName || chatId;
+    const t0 = Date.now();
+    try {
+      const payload: Record<string, any> = {
+        chat_id: chatId,
+        text,
+        disable_notification: disableNotification,
+        disable_web_page_preview: disableWebPagePreview,
+      };
+      if (parseMode === "HTML" || parseMode === "MarkdownV2") {
+        payload.parse_mode = parseMode;
+      }
+      if (replyMarkup) {
+        payload.reply_markup = replyMarkup;
+      }
+
+      const sendData = await telegramBotApiCall(activeToken, "sendMessage", payload, localApiUrl, 8000);
+      const latencyMs = Date.now() - t0;
+
+      if (sendData?.ok) {
+        const messageId = sendData.result?.message_id;
+        results.push({ chatId, label, success: true, messageId, latencyMs });
+        appendTelegramWebhookLog({
+          direction: "outbound",
+          source: "bot_api",
+          eventType: "direct_sms",
+          method: "sendMessage",
+          status: "delivered",
+          chatId,
+          senderLabel: label,
+          messagePreview: text.slice(0, 120),
+          latencyMs,
+          httpStatus: 200,
+        });
+      } else {
+        const errDesc = String(sendData?.description || "Telegram rejected sendMessage");
+        results.push({ chatId, label, success: false, latencyMs, error: errDesc });
+        appendTelegramWebhookLog({
+          direction: "outbound",
+          source: "bot_api",
+          eventType: "direct_sms",
+          method: "sendMessage",
+          status: "failed",
+          chatId,
+          senderLabel: label,
+          messagePreview: text.slice(0, 120),
+          latencyMs,
+          httpStatus: Number(sendData?.error_code || 400),
+          error: errDesc,
+        });
+      }
+    } catch (err: any) {
+      const latencyMs = Date.now() - t0;
+      results.push({ chatId, label, success: false, latencyMs, error: err?.message || "Network error" });
+      appendTelegramWebhookLog({
+        direction: "outbound",
+        source: "bot_api",
+        eventType: "direct_sms",
+        method: "sendMessage",
+        status: "failed",
+        chatId,
+        senderLabel: label,
+        messagePreview: text.slice(0, 120),
+        latencyMs,
+        httpStatus: 500,
+        error: err?.message || "Network error",
+      });
+    }
+  }
+
+  const successCount = results.filter((r) => r.success).length;
+  return safeJson(res, 200, {
+    success: successCount > 0,
+    tokenMasked: tokenMeta.maskedToken,
+    totalTargets: recipients.length,
+    successCount,
+    failedCount: recipients.length - successCount,
+    results,
+    message:
+      successCount > 0
+        ? `Bot SMS delivered to ${successCount}/${recipients.length} user(s).`
+        : `Bot SMS failed (${results[0]?.error || "Telegram rejected delivery"}).`,
+  });
+});
+
+// POST /api/bot/retry-queue (Manage & replay persistent failed Telegram uploads)
+app.post("/api/bot/retry-queue", async (req, res) => {
+  const { action, retryId } = req.body || {};
+
+  if (action === "dismiss" && retryId) {
+    const existing = getTelegramRetryQueue();
+    const next = existing.filter((item) => item.id !== retryId);
+    saveTelegramRetryQueue(next);
+    return safeJson(res, 200, {
+      success: true,
+      retryQueue: next,
+      retrySummary: summarizeRetryQueue(next),
+      message: "Removed item from retry queue.",
+    });
+  }
+
+  if (action === "clear_all") {
+    saveTelegramRetryQueue([]);
+    return safeJson(res, 200, {
+      success: true,
+      retryQueue: [],
+      retrySummary: summarizeRetryQueue([]),
+      message: "Cleared failed upload retry queue.",
+    });
+  }
+
+  const cfg = getSavedTelegramConfig();
+  if (!cfg.botToken) {
+    return safeJson(res, 400, { error: "Configure a valid @BotFather token first before retrying uploads." });
+  }
+
+  const outcome = await replayPendingTelegramRetries({
+    reason: action === "retry_one" ? "manual_single" : "manual_all",
+    onlyId: action === "retry_one" ? retryId : undefined,
+    includeAuthBlocked: true,
+  });
+  const remaining = getTelegramRetryQueue();
+  return safeJson(res, 200, {
+    success: outcome.succeeded > 0 || outcome.attempted === 0,
+    outcome,
+    retryQueue: remaining,
+    retrySummary: summarizeRetryQueue(remaining),
+    message:
+      outcome.attempted === 0
+        ? "No eligible uploads ready to retry."
+        : `Retried ${outcome.attempted}: ${outcome.succeeded} succeeded, ${outcome.failed} failed${outcome.removedMissing ? `, ${outcome.removedMissing} missing file(s) cleared` : ""}.`,
+  });
 });
 
 // POST /api/bot/queue-action (Control active download & Telegram upload tasks from Bot Dashboard)
@@ -10901,8 +12440,11 @@ app.post("/api/bot/auto-upload-test", async (req, res) => {
 async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
   const msg = upd?.message;
   const chatId = msg?.chat?.id;
-  const text = typeof msg?.text === "string" ? msg.text.trim() : "";
-  if (!chatId || !text || !cfg.botToken) return;
+  const rawText = typeof msg?.text === "string" ? msg.text.trim() : "";
+  const rawCaption = typeof msg?.caption === "string" ? msg.caption.trim() : "";
+  const text = rawText || rawCaption;
+  const mediaAttachment = extractIncomingTelegramMediaAttachment(msg);
+  if (!chatId || (!text && !mediaAttachment) || !cfg.botToken) return;
 
   const reply = async (html: string) => {
     try {
@@ -10919,6 +12461,111 @@ async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
   botCommandListenerState.lastCommandAt = new Date().toISOString();
   botCommandListenerState.handledCount++;
 
+  // Handle direct video / media file sent to bot in Telegram chat -> relay/upload to enabled channels
+  if (mediaAttachment) {
+    const latestCfg = getSavedTelegramConfig();
+    if (latestCfg.botPaused) {
+      await reply(`<b>Bot Paused.</b> Send <code>/resume</code> to enable channel video uploads.`);
+      return;
+    }
+    const escapeHtmlStr = (s: string) =>
+      String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const targetChannels = getTargetChannelList(latestCfg);
+    const formattedSize = mediaAttachment.fileSizeBytes > 0 ? formatBytesCompact(mediaAttachment.fileSizeBytes) : "Telegram Media";
+    const baseCaption = mediaAttachment.caption || mediaAttachment.fileName;
+    let successCount = 0;
+    const links: string[] = [];
+    let lastErr = "";
+
+    for (const targetChat of targetChannels) {
+      const chEntry = latestCfg.channels?.find((c) => c.chatId.toLowerCase() === targetChat.toLowerCase());
+      const chToken = (chEntry?.botToken && chEntry.botToken.trim()) || latestCfg.botToken;
+      const chTitle = chEntry?.channelTitle || targetChat;
+      const payload: Record<string, any> = {
+        chat_id: targetChat,
+        [mediaAttachment.payloadField]: mediaAttachment.fileId,
+      };
+      if (mediaAttachment.method !== "sendVideoNote") {
+        payload.caption = formatChannelCaption(
+          chEntry?.customCaption,
+          escapeHtmlStr(baseCaption),
+          undefined,
+          escapeHtmlStr(chTitle),
+          targetChat,
+          formattedSize
+        ).slice(0, 1000);
+        payload.parse_mode = "HTML";
+      }
+      if (mediaAttachment.method === "sendVideo") {
+        payload.supports_streaming = true;
+      }
+
+      const startMs = Date.now();
+      try {
+        const res = await telegramBotApiCall(
+          chToken,
+          mediaAttachment.method,
+          payload,
+          latestCfg.localApiServerUrl,
+          12000
+        );
+        if (res?.ok && res?.result) {
+          successCount++;
+          const msgId = res.result.message_id;
+          const postUrl =
+            msgId && targetChat.startsWith("@")
+              ? `https://t.me/${targetChat.replace("@", "")}/${msgId}`
+              : msgId && targetChat.startsWith("-100")
+              ? `https://t.me/c/${targetChat.replace("-100", "")}/${msgId}`
+              : "";
+          if (postUrl) links.push(postUrl);
+          appendTelegramHistory({
+            id: `tgh_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+            title: baseCaption,
+            filename: mediaAttachment.fileName,
+            formattedSize,
+            fileSizeBytes: mediaAttachment.fileSizeBytes,
+            channelTitle: chTitle,
+            targetChat,
+            channelPostUrl: postUrl,
+            uploadedAt: new Date().toISOString(),
+            durationSeconds: Math.max(1, Math.round((Date.now() - startMs) / 1000)),
+            status: "completed",
+          });
+        } else {
+          lastErr = String(res?.description || "Channel upload failed");
+          appendTelegramHistory({
+            id: `tgh_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+            title: baseCaption,
+            filename: mediaAttachment.fileName,
+            formattedSize,
+            fileSizeBytes: mediaAttachment.fileSizeBytes,
+            channelTitle: chTitle,
+            targetChat,
+            uploadedAt: new Date().toISOString(),
+            durationSeconds: Math.max(1, Math.round((Date.now() - startMs) / 1000)),
+            status: "failed",
+            error: lastErr,
+          });
+        }
+      } catch (err: any) {
+        lastErr = err?.message || "Network error";
+      }
+    }
+
+    if (successCount > 0) {
+      await reply(
+        `Uploaded <b>${escapeHtmlStr(mediaAttachment.fileName)}</b> (${formattedSize}) to <b>${successCount}/${targetChannels.length}</b> channel(s).` +
+        (links.length > 0 ? `\n${links.slice(0, 3).join("\n")}` : "")
+      );
+    } else {
+      await reply(
+        `Could not upload <b>${escapeHtmlStr(mediaAttachment.fileName)}</b>: ${escapeHtmlStr(lastErr || "Channel permission or token error.")}`
+      );
+    }
+    return;
+  }
+
   const defaultBotQuality = normalizeAutoDomainQuality(cfg.autoUploadQuality, "360p");
   const lower = text.toLowerCase();
   if (lower.startsWith("/start") || lower.startsWith("/help")) {
@@ -10932,7 +12579,7 @@ async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
       `/auto on|off - Toggle auto-post for completed downloads\n` +
       `/pause - Pause automatic Telegram posting &amp; watchers\n` +
       `/resume - Resume automatic Telegram posting\n` +
-      `Or send any video URL directly to download (${defaultBotQuality}) and auto-post.`
+      `Send any <b>video file</b> or <b>video URL</b> directly to upload &amp; broadcast to all enabled channels.`
     );
   } else if (lower.startsWith("/status")) {
     const latestCfg = getSavedTelegramConfig();
@@ -10970,7 +12617,7 @@ async function processTelegramBotUpdate(upd: any, cfg: SavedTelegramConfig) {
     const latestCfg = getSavedTelegramConfig();
     latestCfg.botPaused = true;
     writeTelegramConfig(latestCfg);
-    await reply(`<b>Bot Paused.</b> Automatic Telegram uploads & domain watcher downloads are paused.`);
+    await reply(`<b>Bot Paused.</b> Automatic Telegram uploads &amp; domain watcher downloads are paused.`);
   } else if (lower.startsWith("/resume")) {
     const latestCfg = getSavedTelegramConfig();
     latestCfg.botPaused = false;
@@ -11051,6 +12698,9 @@ setInterval(async () => {
 
     botCommandListenerState.lastError = null;
     const updates = Array.isArray(resData.result) ? resData.result : [];
+    if (updates.length > 0) {
+      recordBotUsersFromUpdates(updates, "polling");
+    }
     for (const upd of updates) {
       if (typeof upd.update_id === "number") {
         botCommandListenerState.lastOffset = Math.max(botCommandListenerState.lastOffset, upd.update_id + 1);
@@ -11138,6 +12788,112 @@ app.post("/api/speedtest/upload", (req, res) => {
   });
 });
 
+// ==============================================================
+// WEBSITE ADS & SPONSOR MANAGER API
+// ==============================================================
+const WEBSITE_ADS_CONFIG_PATH = path.join(process.cwd(), "website_ads_config.json");
+
+function getWebsiteAdsConfig(): WebsiteAdsConfig {
+  if (fs.existsSync(WEBSITE_ADS_CONFIG_PATH)) {
+    try {
+      const raw = fs.readFileSync(WEBSITE_ADS_CONFIG_PATH, "utf-8");
+      const parsed = JSON.parse(raw);
+      return normalizeWebsiteAdsConfig(parsed);
+    } catch {}
+  }
+  return createDefaultWebsiteAdsConfig();
+}
+
+function saveWebsiteAdsConfig(cfg: WebsiteAdsConfig): WebsiteAdsConfig {
+  const normalized = normalizeWebsiteAdsConfig({ ...cfg, updatedAt: new Date().toISOString() }, cfg);
+  try {
+    fs.writeFileSync(WEBSITE_ADS_CONFIG_PATH, JSON.stringify(normalized, null, 2), "utf-8");
+  } catch (err) {
+    console.warn("[Website Ads] Config write failed:", err);
+  }
+  return normalized;
+}
+
+app.get("/api/ads/config", (_req, res) => {
+  const config = getWebsiteAdsConfig();
+  return safeJson(res, 200, {
+    success: true,
+    config,
+    summary: computeAdsSummary(config),
+  });
+});
+
+app.post("/api/ads/config", (req, res) => {
+  const current = getWebsiteAdsConfig();
+  const body = req.body || {};
+  const merged = normalizeWebsiteAdsConfig(
+    {
+      globalEnabled: body.globalEnabled,
+      showPlaceholdersWhenEmpty: body.showPlaceholdersWhenEmpty,
+      slots: body.slots,
+    },
+    current
+  );
+  // Preserve real server-tracked counters unless explicitly reset via /reset-stats
+  for (const id of AD_PLACEMENT_IDS) {
+    merged.slots[id].impressions = current.slots[id].impressions;
+    merged.slots[id].clicks = current.slots[id].clicks;
+  }
+  const saved = saveWebsiteAdsConfig(merged);
+  return safeJson(res, 200, {
+    success: true,
+    config: saved,
+    summary: computeAdsSummary(saved),
+  });
+});
+
+app.post("/api/ads/:slotId/event", (req, res) => {
+  const slotId = String(req.params.slotId || "") as AdPlacementId;
+  if (!AD_PLACEMENT_IDS.includes(slotId)) {
+    return safeJson(res, 400, { error: "Invalid ad placement ID." });
+  }
+  const type = req.body?.type;
+  if (type !== "impression" && type !== "click") {
+    return safeJson(res, 400, { error: "Event type must be 'impression' or 'click'." });
+  }
+  const current = getWebsiteAdsConfig();
+  if (type === "impression") {
+    current.slots[slotId].impressions += 1;
+  } else {
+    current.slots[slotId].clicks += 1;
+  }
+  const saved = saveWebsiteAdsConfig(current);
+  return safeJson(res, 200, {
+    success: true,
+    slotId,
+    impressions: saved.slots[slotId].impressions,
+    clicks: saved.slots[slotId].clicks,
+    summary: computeAdsSummary(saved),
+  });
+});
+
+app.post("/api/ads/:slotId/reset-stats", (req, res) => {
+  const slotId = String(req.params.slotId || "");
+  const current = getWebsiteAdsConfig();
+  if (slotId === "all") {
+    for (const id of AD_PLACEMENT_IDS) {
+      current.slots[id].impressions = 0;
+      current.slots[id].clicks = 0;
+    }
+  } else if (AD_PLACEMENT_IDS.includes(slotId as AdPlacementId)) {
+    current.slots[slotId as AdPlacementId].impressions = 0;
+    current.slots[slotId as AdPlacementId].clicks = 0;
+  } else {
+    return safeJson(res, 400, { error: "Invalid ad placement ID." });
+  }
+  const saved = saveWebsiteAdsConfig(current);
+  return safeJson(res, 200, {
+    success: true,
+    config: saved,
+    summary: computeAdsSummary(saved),
+  });
+});
+
 async function startServer() {
   const distPath = path.join(process.cwd(), "dist");
   const hasDist = fs.existsSync(path.join(distPath, "index.html"));
@@ -11188,6 +12944,13 @@ async function startServer() {
       console.warn("Background verifyDependencies warning:", e);
     }
   }, 100);
+
+  // Periodically auto-retry transient network-failed uploads when bot is unpaused
+  setInterval(() => {
+    const cfg = getSavedTelegramConfig();
+    if (!cfg.botToken || cfg.botPaused) return;
+    replayPendingTelegramRetries({ reason: "auto_interval", includeAuthBlocked: false }).catch(() => {});
+  }, 60 * 1000);
 }
 
 startServer();

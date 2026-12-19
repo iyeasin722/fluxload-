@@ -275,3 +275,95 @@ export function evaluateAutoUploadSystemReadiness(
     stages,
   };
 }
+
+export interface IncomingTelegramMediaAttachment {
+  kind: 'video' | 'video_note' | 'document' | 'audio' | 'photo';
+  method: 'sendVideo' | 'sendVideoNote' | 'sendDocument' | 'sendAudio' | 'sendPhoto';
+  payloadField: 'video' | 'video_note' | 'document' | 'audio' | 'photo';
+  fileId: string;
+  fileName: string;
+  fileSizeBytes: number;
+  mimeType?: string;
+  caption?: string;
+}
+
+export function extractIncomingTelegramMediaAttachment(
+  msg: any
+): IncomingTelegramMediaAttachment | null {
+  if (!msg || typeof msg !== 'object') return null;
+  const caption = typeof msg.caption === 'string' && msg.caption.trim() ? msg.caption.trim() : undefined;
+
+  if (msg.video && typeof msg.video.file_id === 'string') {
+    return {
+      kind: 'video',
+      method: 'sendVideo',
+      payloadField: 'video',
+      fileId: msg.video.file_id,
+      fileName: msg.video.file_name || 'telegram_video.mp4',
+      fileSizeBytes: Number(msg.video.file_size) || 0,
+      mimeType: msg.video.mime_type,
+      caption,
+    };
+  }
+
+  if (msg.video_note && typeof msg.video_note.file_id === 'string') {
+    return {
+      kind: 'video_note',
+      method: 'sendVideoNote',
+      payloadField: 'video_note',
+      fileId: msg.video_note.file_id,
+      fileName: 'video_note.mp4',
+      fileSizeBytes: Number(msg.video_note.file_size) || 0,
+      mimeType: 'video/mp4',
+      caption,
+    };
+  }
+
+  if (msg.document && typeof msg.document.file_id === 'string') {
+    const fileName = String(msg.document.file_name || 'document.bin');
+    const mime = String(msg.document.mime_type || '').toLowerCase();
+    const isVideoDoc =
+      mime.startsWith('video/') || /\.(mp4|mkv|webm|mov|avi|m4v)$/i.test(fileName);
+    return {
+      kind: 'document',
+      method: isVideoDoc ? 'sendVideo' : 'sendDocument',
+      payloadField: isVideoDoc ? 'video' : 'document',
+      fileId: msg.document.file_id,
+      fileName,
+      fileSizeBytes: Number(msg.document.file_size) || 0,
+      mimeType: msg.document.mime_type,
+      caption,
+    };
+  }
+
+  if (msg.audio && typeof msg.audio.file_id === 'string') {
+    return {
+      kind: 'audio',
+      method: 'sendAudio',
+      payloadField: 'audio',
+      fileId: msg.audio.file_id,
+      fileName: msg.audio.file_name || msg.audio.title || 'audio.mp3',
+      fileSizeBytes: Number(msg.audio.file_size) || 0,
+      mimeType: msg.audio.mime_type,
+      caption,
+    };
+  }
+
+  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+    const best = msg.photo[msg.photo.length - 1];
+    if (best && typeof best.file_id === 'string') {
+      return {
+        kind: 'photo',
+        method: 'sendPhoto',
+        payloadField: 'photo',
+        fileId: best.file_id,
+        fileName: 'photo.jpg',
+        fileSizeBytes: Number(best.file_size) || 0,
+        caption,
+      };
+    }
+  }
+
+  return null;
+}
+

@@ -36,12 +36,16 @@
     }
   ],
   "botUsername": "black_world722_bot",
-  "autoSend": true,
+  "autoSend": false,
   "botPaused": false,
   "botCommandsPollingEnabled": false,
   "webhookUrl": "",
+  "webhookSecretToken": "",
   "removeSizeLimit": true,
   "maxUploadGb": 10,
   "uploadDeliveryMode": "smart_10gb",
-  "localApiServerUrl": ""
+  "localApiServerUrl": "",
+  "autoUploadQuality": "360p",
+  "channelDistributionMode": "one_per_channel",
+  "lastChannelRoundRobinIndex": -1
 }

@@ -22,6 +22,9 @@ import { KeyboardShortcutsModal } from './components/KeyboardShortcutsModal';
 import { SpeedTestModal } from './components/SpeedTestModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { BotControlDashboard } from './components/BotControlDashboard';
+import { AdBannerSlot } from './components/AdBannerSlot';
+import { AdsManagerModal } from './components/AdsManagerModal';
+import { computeAdsSummary, type WebsiteAdsConfig } from './utils/websiteAds';
 import {
   VideoInfo,
   DownloadType,
@@ -180,9 +183,12 @@ export default function App() {
       customCaption?: string;
     }>;
     autoSend?: boolean;
+    botPaused?: boolean;
     removeSizeLimit?: boolean;
     maxUploadGb?: number;
     uploadDeliveryMode?: string;
+    channelDistributionMode?: 'one_per_channel' | 'all_channels';
+    nextTargetChannel?: string;
   } | null>(null);
 
   // Logo & Telegram Sticker Maker Studio state
@@ -190,6 +196,19 @@ export default function App() {
 
   // Speed Test & Live Speed Meter modal state
   const [isSpeedTestOpen, setIsSpeedTestOpen] = useState(false);
+
+  // Website Ads & Sponsor Manager state
+  const [adsConfig, setAdsConfig] = useState<WebsiteAdsConfig | null>(null);
+  const [isAdsManagerOpen, setIsAdsManagerOpen] = useState(false);
+
+  useEffect(() => {
+    apiFetch('/api/ads/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.config) setAdsConfig(data.config);
+      })
+      .catch(() => {});
+  }, []);
 
   const [globalToasts, setGlobalToasts] = useState<ToastData[]>([]);
 
@@ -1162,40 +1181,43 @@ export default function App() {
         saveFirestore();
       }
 
-      // 3. AUTOMATIC POST TO TELEGRAM CHANNEL (Auto upload to @FluxLoad & all configured channels simultaneously)
-      (async () => {
-        try {
-          const activeChannels = telegramConfig?.channels?.filter(c => c.enabled !== false) || [];
-          const activeTargets = activeChannels.map(c => c.chatId);
-          if (!activeTargets.includes('@FluxLoad')) {
-            activeTargets.unshift('@FluxLoad');
-          }
-          const channelNames = activeChannels.length > 0
-            ? activeChannels.map(c => c.channelTitle || c.chatId).join(', ')
-            : '@FluxLoad';
+      // 3. AUTOMATIC POST TO TELEGRAM CHANNEL (only when autoSend is enabled and bot is not paused)
+      if (telegramConfig?.configured && telegramConfig?.autoSend !== false && !telegramConfig?.botPaused) {
+        (async () => {
+          try {
+            const isOnePerChannel = telegramConfig?.channelDistributionMode !== 'all_channels';
+            const activeChannels = telegramConfig?.channels?.filter(c => c.enabled !== false) || [];
+            const activeTargets = activeChannels.map(c => c.chatId);
+            const nextCh = telegramConfig?.nextTargetChannel || activeTargets[0] || '@FluxLoad';
+            const channelNames = activeChannels.length > 0
+              ? activeChannels.map(c => c.channelTitle || c.chatId).join(', ')
+              : '@FluxLoad';
 
-          setTaskStatus((prev) => ({
-            ...prev,
-            telegramStatus: 'uploading',
-          }));
+            setTaskStatus((prev) => ({
+              ...prev,
+              telegramStatus: 'uploading',
+            }));
 
-          addGlobalToast(
-            'info',
-            '🚀 Telegram Auto-Post',
-            `"${recordTitle}" ভিডিওটি একই সাথে সকল Telegram চ্যানেল (${channelNames})-এ আপলোড হচ্ছে...`,
-            4000
-          );
+            addGlobalToast(
+              'info',
+              '🚀 Telegram Auto-Post',
+              isOnePerChannel
+                ? `"${recordTitle}" ভিডিওটি 1 Channel · 1 Video মোডে ${nextCh} চ্যানেলে আপলোড হচ্ছে...`
+                : `"${recordTitle}" ভিডিওটি একই সাথে সকল Telegram চ্যানেল (${channelNames})-এ আপলোড হচ্ছে...`,
+              4000
+            );
 
-          const postRes = await apiFetch('/api/telegram/send', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              taskId,
-              downloadUrl: taskStatus.downloadUrl,
-              caption: recordTitle,
-              targetChats: activeTargets,
-            }),
-          });
+            const postRes = await apiFetch('/api/telegram/send', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                taskId,
+                downloadUrl: taskStatus.downloadUrl,
+                caption: recordTitle,
+                ...(isOnePerChannel ? {} : { targetChats: activeTargets }),
+                isAutoPost: true,
+              }),
+            });
 
           let postData: any = null;
           try {
@@ -1251,20 +1273,27 @@ export default function App() {
               `বট @${telegramConfig?.botUsername || 'black_world722_bot'} টেলিগ্রাম চ্যানেলে Administrator হিসেবে নেই। চ্যানেলে বটকে Administrator করুন (Post Messages পারমিশন দিয়ে)।`,
               10000
             );
-          } else if (postData) {
-            setTaskStatus((prev) => ({
-              ...prev,
-              telegramUploading: false,
-              telegramStatus: 'error',
-              telegramChannels: postData.results,
-              telegramError: postData.error || postData.message,
-            }));
-            console.warn('Telegram Auto-Post notice:', postData.error);
+            } else if (postData?.skipped) {
+              setTaskStatus((prev) => ({
+                ...prev,
+                telegramUploading: false,
+                telegramStatus: undefined,
+              }));
+            } else if (postData) {
+              setTaskStatus((prev) => ({
+                ...prev,
+                telegramUploading: false,
+                telegramStatus: 'error',
+                telegramChannels: postData.results,
+                telegramError: postData.error || postData.message,
+              }));
+              console.warn('Telegram Auto-Post notice:', postData.error);
+            }
+          } catch (err: any) {
+            console.warn('Auto Telegram send notice:', err?.message || err);
           }
-        } catch (err: any) {
-          console.warn('Auto Telegram send notice:', err?.message || err);
-        }
-      })();
+        })();
+      }
     } else if (taskStatus.status === 'error') {
       if (settings?.playNotificationSound !== false) {
         soundNotify.playErrorSound();
@@ -1727,6 +1756,16 @@ export default function App() {
             <YtDlpAlertBanner status={systemStatus} />
           )}
 
+          {/* Top Website Ad Placement (only visible when configured & enabled) */}
+          {appMode === 'single' && (
+            <AdBannerSlot
+              config={adsConfig}
+              slotId="top_banner"
+              onOpenAdsManager={() => setIsAdsManagerOpen(true)}
+              className="mb-4"
+            />
+          )}
+
           {/* SINGLE DOWNLOAD MODE - Fully Automatic (No Save Page, No 2nd Save Button) */}
           {appMode === 'single' && (
             <UrlInputCard
@@ -1760,6 +1799,16 @@ export default function App() {
               onOpenStickerMaker={() => setIsStickerMakerOpen(true)}
               onOpenHistory={() => setIsHistoryOpen(true)}
               onOpenSpeedTest={() => setIsSpeedTestOpen(true)}
+            />
+          )}
+
+          {/* In-Feed Website Ad Placement (or 1 clean setup placeholder when empty) */}
+          {appMode === 'single' && (
+            <AdBannerSlot
+              config={adsConfig}
+              slotId="in_feed"
+              onOpenAdsManager={() => setIsAdsManagerOpen(true)}
+              className="mt-5"
             />
           )}
 
@@ -1877,13 +1926,27 @@ export default function App() {
               onBackToDownloads={() => setAppMode('single')}
               onOpenStickerMaker={() => setIsStickerMakerOpen(true)}
               onOpenDomainWatchers={() => setAppMode('crawler')}
+              onOpenAdsManager={() => setIsAdsManagerOpen(true)}
             />
           )}
         </div>
       </main>
 
+      {/* Footer Website Ad Placement (only visible when configured & enabled) */}
+      {appMode !== 'bot' && (
+        <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 md:px-8 pb-5">
+          <AdBannerSlot
+            config={adsConfig}
+            slotId="footer_banner"
+            onOpenAdsManager={() => setIsAdsManagerOpen(true)}
+          />
+        </div>
+      )}
+
       <Footer
         onOpenDiagnostics={() => handleOpenSettings('diagnostics')}
+        onOpenAdsManager={() => setIsAdsManagerOpen(true)}
+        activeAdCount={adsConfig ? computeAdsSummary(adsConfig).activeSlots : 0}
       />
 
       {isSettingsOpen && (
@@ -2013,6 +2076,15 @@ export default function App() {
         onClose={() => setIsSpeedTestOpen(false)}
         activeTaskStatus={taskId ? taskStatus : null}
         activeTaskTitle={videoInfo?.title}
+      />
+
+      {/* Website Ads & Sponsor Banner Manager Modal */}
+      <AdsManagerModal
+        isOpen={isAdsManagerOpen}
+        onClose={() => setIsAdsManagerOpen(false)}
+        config={adsConfig}
+        onConfigSaved={(nextConfig) => setAdsConfig(nextConfig)}
+        onShowToast={addGlobalToast}
       />
 
       {/* Mobile Bottom Navigation Bar */}
