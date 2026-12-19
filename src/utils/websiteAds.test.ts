@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildSandboxedAdSrcDoc,
+  clampAdFrameHeight,
   computeAdsSummary,
   createDefaultWebsiteAdsConfig,
   normalizeWebsiteAdsConfig,
@@ -87,8 +88,20 @@ test('computeAdsSummary calculates real active slots, totals, and CTR cleanly', 
   assert.equal(emptySummary.activeSlots, 0);
 });
 
-test('buildSandboxedAdSrcDoc wraps snippet in isolated HTML document', () => {
-  const doc = buildSandboxedAdSrcDoc('<a href="https://example.com">Sponsor</a>');
+test('buildSandboxedAdSrcDoc wraps snippet in isolated HTML document with resize reporter', () => {
+  const doc = buildSandboxedAdSrcDoc('<a href="https://example.com">Sponsor</a>', 'footer_banner');
   assert.match(doc, /<!DOCTYPE html>/);
   assert.match(doc, /<a href="https:\/\/example\.com">Sponsor<\/a>/);
+  assert.match(doc, /fluxload-ad-size/);
+  assert.match(doc, /"footer_banner"/);
+});
+
+test('clampAdFrameHeight clamps invalid, zero, small, and oversized iframe heights safely', () => {
+  assert.equal(clampAdFrameHeight(0), 0);
+  assert.equal(clampAdFrameHeight(-20), 0);
+  assert.equal(clampAdFrameHeight(Number.NaN), 0);
+  assert.equal(clampAdFrameHeight('90'), 0);
+  assert.equal(clampAdFrameHeight(24), 60);
+  assert.equal(clampAdFrameHeight(120.2), 121);
+  assert.equal(clampAdFrameHeight(1500), 600);
 });

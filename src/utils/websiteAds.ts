@@ -238,7 +238,14 @@ export function computeAdsSummary(config: WebsiteAdsConfig): {
   };
 }
 
-export function buildSandboxedAdSrcDoc(embedCode: string): string {
+export function clampAdFrameHeight(rawHeight: unknown): number {
+  if (typeof rawHeight !== 'number' || !Number.isFinite(rawHeight)) return 0;
+  if (rawHeight <= 0) return 0;
+  return Math.max(60, Math.min(600, Math.ceil(rawHeight)));
+}
+
+export function buildSandboxedAdSrcDoc(embedCode: string, slotId: AdPlacementId = 'in_feed'): string {
+  const safeSlotJson = JSON.stringify(slotId);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -252,7 +259,7 @@ export function buildSandboxedAdSrcDoc(embedCode: string): string {
     display: flex;
     align-items: center;
     justify-content: center;
-    min-height: 100%;
+    width: 100%;
     overflow: hidden;
     font-family: system-ui, -apple-system, sans-serif;
     color: #e2e8f0;
@@ -263,6 +270,58 @@ export function buildSandboxedAdSrcDoc(embedCode: string): string {
   }
 </style>
 </head>
-<body>${embedCode}</body>
+<body>${embedCode}
+<script>
+(function () {
+  var SLOT_ID = ${safeSlotJson};
+  var IGNORED = { SCRIPT: 1, STYLE: 1, META: 1, LINK: 1, NOSCRIPT: 1, TEMPLATE: 1 };
+  function detectContent() {
+    var body = document.body;
+    if (!body) return { hasContent: false, height: 0 };
+    var hasVisible = false;
+    var maxBottom = 0;
+    var nodes = body.querySelectorAll('*');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (IGNORED[el.tagName]) continue;
+      var rect = el.getBoundingClientRect();
+      if (rect.width >= 10 && rect.height >= 10) {
+        hasVisible = true;
+        if (rect.bottom > maxBottom) maxBottom = rect.bottom;
+      }
+    }
+    if (!hasVisible && (body.textContent || '').trim().length > 0) {
+      hasVisible = true;
+    }
+    var h = hasVisible ? Math.ceil(Math.max(maxBottom, body.scrollHeight || 0)) : 0;
+    return { hasContent: hasVisible && h > 0, height: h };
+  }
+  function report() {
+    try {
+      var info = detectContent();
+      parent.postMessage({
+        type: 'fluxload-ad-size',
+        slotId: SLOT_ID,
+        hasContent: info.hasContent,
+        height: info.height
+      }, '*');
+    } catch (e) {}
+  }
+  report();
+  window.addEventListener('load', report);
+  setTimeout(report, 400);
+  setTimeout(report, 1500);
+  setTimeout(report, 3500);
+  try {
+    if (window.MutationObserver && document.body) {
+      new MutationObserver(report).observe(document.body, { childList: true, subtree: true, attributes: true });
+    }
+    if (window.ResizeObserver && document.body) {
+      new ResizeObserver(report).observe(document.body);
+    }
+  } catch (e) {}
+})();
+</script>
+</body>
 </html>`;
 }

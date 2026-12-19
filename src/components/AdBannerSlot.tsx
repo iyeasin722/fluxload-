@@ -1,7 +1,8 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, Megaphone, Settings2 } from 'lucide-react';
 import {
   buildSandboxedAdSrcDoc,
+  clampAdFrameHeight,
   sanitizeAdImageUrl,
   sanitizeAdUrl,
   shouldRenderAdSlot,
@@ -25,7 +26,44 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({
 }) => {
   const mode = shouldRenderAdSlot(config, slotId);
   const impressionSentForKey = useRef<string | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const slot = config?.slots[slotId];
+  const [frameState, setFrameState] = useState<{ hasContent: boolean; height: number }>({
+    hasContent: false,
+    height: 0,
+  });
+
+  const codeSrcDoc = useMemo(() => {
+    if (mode !== 'live' || !slot || slot.mode !== 'code') return '';
+    return buildSandboxedAdSrcDoc(slot.embedCode, slotId);
+  }, [mode, slot, slotId]);
+
+  useEffect(() => {
+    setFrameState({ hasContent: false, height: 0 });
+  }, [codeSrcDoc]);
+
+  useEffect(() => {
+    if (mode !== 'live' || !slot || slot.mode !== 'code') return;
+    const handleMessage = (event: MessageEvent) => {
+      if (event.source !== iframeRef.current?.contentWindow) return;
+      const data = event.data as {
+        type?: unknown;
+        slotId?: unknown;
+        hasContent?: unknown;
+        height?: unknown;
+      } | null;
+      if (!data || data.type !== 'fluxload-ad-size' || data.slotId !== slotId) return;
+      const hasContent = Boolean(data.hasContent);
+      const height = hasContent ? clampAdFrameHeight(data.height) : 0;
+      setFrameState((prev) =>
+        prev.hasContent === (hasContent && height > 0) && prev.height === height
+          ? prev
+          : { hasContent: hasContent && height > 0, height }
+      );
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [mode, slot, slotId]);
 
   useEffect(() => {
     if (mode !== 'live' || !slot) return;
@@ -87,34 +125,45 @@ export const AdBannerSlot: React.FC<AdBannerSlotProps> = ({
     );
   }
 
-  // Live External Network Code (strictly sandboxed iframe)
+  // Live External Network Code (strictly sandboxed iframe; collapses cleanly if script injects no visible banner)
   if (slot.mode === 'code') {
-    const srcDoc = buildSandboxedAdSrcDoc(slot.embedCode);
+    const isVisible = frameState.hasContent && frameState.height > 0;
     return (
       <section
         aria-label={slot.badgeLabel || 'Advertisement'}
-        className={`w-full rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2.5 ${className}`}
+        aria-hidden={!isVisible}
+        data-ad-slot={slotId}
+        data-ad-visible={isVisible ? 'true' : 'false'}
+        className={
+          isVisible
+            ? `w-full rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2.5 ${className}`
+            : 'w-0 h-0 overflow-hidden m-0 p-0 border-0 pointer-events-none'
+        }
       >
-        <div className="flex items-center justify-between mb-1.5 px-1">
-          <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            {slot.badgeLabel || 'Sponsored'}
-          </span>
-          {onOpenAdsManager && (
-            <button
-              type="button"
-              onClick={onOpenAdsManager}
-              className="text-[10px] text-slate-500 hover:text-cyan-400 cursor-pointer transition-colors"
-            >
-              Manage Ads
-            </button>
-          )}
-        </div>
+        {isVisible && (
+          <div className="flex items-center justify-between mb-1.5 px-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+              {slot.badgeLabel || 'Sponsored'}
+            </span>
+            {onOpenAdsManager && (
+              <button
+                type="button"
+                onClick={onOpenAdsManager}
+                className="text-[10px] text-slate-500 hover:text-cyan-400 cursor-pointer transition-colors"
+              >
+                Manage Ads
+              </button>
+            )}
+          </div>
+        )}
         <iframe
+          ref={iframeRef}
           title={`${slot.label} Advertisement`}
-          srcDoc={srcDoc}
+          srcDoc={codeSrcDoc}
           sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
-          referrerPolicy="no-referrer"
-          className="w-full min-h-[90px] border-0 bg-transparent rounded-lg overflow-hidden"
+          referrerPolicy="origin"
+          style={isVisible ? { height: `${frameState.height}px` } : { height: '0px', width: '0px' }}
+          className="w-full border-0 bg-transparent rounded-lg overflow-hidden block"
         />
       </section>
     );

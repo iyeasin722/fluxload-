@@ -1426,6 +1426,9 @@ app.get("/api/system-status", (req, res) => {
     const localTmpPath = path.join(process.cwd(), "tmp", "yt-dlp");
     if (fs.existsSync(localTmpPath)) {
       installed = true;
+      try {
+        version = execSync(`"${localTmpPath}" --version`, { timeout: 2500 }).toString().trim();
+      } catch {}
     } else {
       const result = execSync("yt-dlp --version", { timeout: 2000 }).toString();
       if (result.trim()) {

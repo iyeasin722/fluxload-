@@ -6,3 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+tmp/fluxload/
+tmp/*.mp4
+tmp/*.webm
+tmp/*.mkv
+tmp/*.mov
+tmp/*.mp3
+tmp/*.part*
+tmp/*.ytdl

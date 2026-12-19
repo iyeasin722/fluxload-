@@ -1934,12 +1934,14 @@ export default function App() {
 
       {/* Footer Website Ad Placement (only visible when configured & enabled) */}
       {appMode !== 'bot' && (
-        <div className="w-full max-w-4xl mx-auto px-3 sm:px-4 md:px-8 pb-5">
-          <AdBannerSlot
-            config={adsConfig}
-            slotId="footer_banner"
-            onOpenAdsManager={() => setIsAdsManagerOpen(true)}
-          />
+        <div className="w-full px-3 sm:px-4 md:px-8 pb-5">
+          <div className="w-full max-w-4xl mx-auto">
+            <AdBannerSlot
+              config={adsConfig}
+              slotId="footer_banner"
+              onOpenAdsManager={() => setIsAdsManagerOpen(true)}
+            />
+          </div>
         </div>
       )}
 
