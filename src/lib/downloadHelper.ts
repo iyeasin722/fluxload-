@@ -8,6 +8,7 @@
  */
 
 import { resolveApiUrl, triggerDirectBrowserDownload } from './apiConfig';
+import { isMobileDevice, pickDownloadStrategy } from '../utils/mobileDownload';
 
 export { triggerDirectBrowserDownload };
 
@@ -62,6 +63,30 @@ export async function downloadFileWithBlob(
   recentCompletedDownloads.set(urlKey, now);
 
   const targetUrl = resolveApiUrl(url);
+  const mobile =
+    typeof navigator !== 'undefined' &&
+    isMobileDevice(navigator.userAgent, navigator.maxTouchPoints || 0);
+
+  // On mobile phones & in-app WebViews, stream directly via native OS download manager
+  // to avoid JS RAM exhaustion and blocked async blob clicks.
+  if (pickDownloadStrategy({ isMobile: mobile }) === 'direct') {
+    try {
+      triggerDirectBrowserDownload(targetUrl, suggestedFilename);
+      if (onProgress) {
+        onProgress({
+          loaded: 1,
+          total: 1,
+          percent: 100,
+          loadedFormatted: 'Sent to phone',
+          totalFormatted: 'Direct',
+        });
+      }
+      return;
+    } finally {
+      ongoingDownloads.delete(fileKey);
+      ongoingDownloads.delete(urlKey);
+    }
+  }
 
   try {
     // Check if target is same-origin
@@ -165,5 +190,6 @@ export async function downloadFileWithBlob(
     triggerDirectBrowserDownload(targetUrl, suggestedFilename);
   } finally {
     ongoingDownloads.delete(fileKey);
+    ongoingDownloads.delete(urlKey);
   }
 }

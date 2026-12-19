@@ -381,7 +381,52 @@ export const UrlInputCard: React.FC<UrlInputCardProps> = ({
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const handleSaveToDevice = async () => {
+  // Direct CDN link (0 MB server video bandwidth) state
+  const [directLinkBusy, setDirectLinkBusy] = useState(false);
+  const [directLinkResult, setDirectLinkResult] = useState<{
+    eligible: boolean;
+    directUrl?: string;
+    title?: string;
+    ext?: string;
+    qualityLabel?: string;
+    reason?: string;
+  } | null>(null);
+
+  const handleGetDirectLink = async () => {
+    const clean = singleUrl.trim();
+    if (!clean || directLinkBusy) return;
+    setDirectLinkBusy(true);
+    setDirectLinkResult(null);
+    try {
+      const res = await apiFetch('/api/direct-link', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: clean,
+          type: quickType,
+          quality: quickQuality,
+        }),
+      });
+      const data = await res.json();
+      setDirectLinkResult({
+        eligible: Boolean(data?.eligible),
+        directUrl: data?.directUrl,
+        title: data?.title,
+        ext: data?.ext,
+        qualityLabel: data?.qualityLabel,
+        reason: data?.reason || data?.error || 'Direct link unavailable.',
+      });
+    } catch (err: any) {
+      setDirectLinkResult({
+        eligible: false,
+        reason: err?.message || 'Could not reach server for direct link extraction.',
+      });
+    } finally {
+      setDirectLinkBusy(false);
+    }
+  };
+
+  const handleSaveToDevice = async (force = false) => {
     if (!taskStatus?.downloadUrl || isSavingToDisk) return;
     setIsSavingToDisk(true);
     setSaveError(null);
@@ -391,9 +436,14 @@ export const UrlInputCard: React.FC<UrlInputCardProps> = ({
       const cleanTitle = rawTitle.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
       const ext = isAudioOnly ? 'mp3' : 'mp4';
       const filename = `${cleanTitle}.${ext}`;
-      await downloadFileWithBlob(taskStatus.downloadUrl, filename, (p) => {
-        setSaveProgress(p);
-      });
+      await downloadFileWithBlob(
+        taskStatus.downloadUrl,
+        filename,
+        (p) => {
+          setSaveProgress(p);
+        },
+        force
+      );
       setSaveSuccess(true);
     } catch (err: any) {
       console.error('Save error in UrlInputCard:', err);
@@ -1351,9 +1401,9 @@ export const UrlInputCard: React.FC<UrlInputCardProps> = ({
                   }
                 }}
                 disabled={isBusy}
-                placeholder="Paste media link here (Ctrl+V) • Press Ctrl+Enter to Download..."
+                placeholder="Paste video or audio link..."
                 required
-                className="w-full pl-4 pr-16 sm:pr-52 py-3.5 bg-slate-950/80 border border-slate-700/80 rounded-2xl text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500/50 focus:border-cyan-500 text-sm md:text-base transition-all shadow-inner disabled:opacity-60"
+                className="w-full pl-4 pr-28 sm:pr-52 py-3.5 bg-slate-950/80 border border-slate-700/80 rounded-2xl text-slate-100 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-cyan-500/50 focus:border-cyan-500 text-sm md:text-base transition-all shadow-inner disabled:opacity-60"
               />
               <div className="absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center space-x-1.5">
                 {singleUrl && !isBusy && (
@@ -1951,6 +2001,62 @@ export const UrlInputCard: React.FC<UrlInputCardProps> = ({
             >
               {renderPrimaryButtonContent()}
             </button>
+
+            {phase === 'idle' && (
+              <div className="mt-2.5 space-y-2">
+                <button
+                  type="button"
+                  onClick={handleGetDirectLink}
+                  disabled={!singleUrl.trim() || directLinkBusy}
+                  className="w-full py-2.5 px-4 rounded-xl border border-slate-700/80 bg-slate-950/70 hover:bg-slate-800/80 hover:border-emerald-500/40 disabled:opacity-45 disabled:cursor-not-allowed text-xs font-semibold text-emerald-300 flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  {directLinkBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
+                  ) : (
+                    <Zap className="w-3.5 h-3.5 text-emerald-400" />
+                  )}
+                  <span>
+                    {directLinkBusy
+                      ? 'Checking direct CDN link...'
+                      : 'Free Direct Link (Saves Server Bandwidth)'}
+                  </span>
+                </button>
+
+                {directLinkResult && (
+                  <div
+                    className={`rounded-xl border px-3.5 py-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
+                      directLinkResult.eligible
+                        ? 'bg-emerald-950/40 border-emerald-500/35 text-emerald-200'
+                        : 'bg-slate-950/80 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold">
+                        {directLinkResult.eligible
+                          ? `Direct ${directLinkResult.qualityLabel || 'MP4'} ready · ~0 MB server bandwidth`
+                          : 'Direct CDN unavailable for this URL'}
+                      </div>
+                      <div className="text-[11px] opacity-80 truncate">
+                        {directLinkResult.eligible
+                          ? directLinkResult.title || 'Opens directly from source CDN on your phone.'
+                          : directLinkResult.reason || 'Use the main Download button above instead.'}
+                      </div>
+                    </div>
+                    {directLinkResult.eligible && directLinkResult.directUrl && (
+                      <a
+                        href={directLinkResult.directUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Save Directly</span>
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* LIVE PROGRESS SECTION (Opens automatically during or after download) */}
@@ -2285,7 +2391,7 @@ export const UrlInputCard: React.FC<UrlInputCardProps> = ({
                       <div className="text-center pt-1.5 flex flex-wrap items-center justify-center gap-3">
                         <button
                           type="button"
-                          onClick={() => handleSaveToDevice()}
+                          onClick={() => handleSaveToDevice(true)}
                           disabled={isSavingToDisk}
                           className="text-[11px] text-slate-400 hover:text-cyan-300 underline cursor-pointer transition-colors"
                         >

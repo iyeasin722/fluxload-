@@ -7,6 +7,8 @@
  *    connecting to an external backend server (Render, Railway, VPS, etc.)
  */
 
+import { buildDirectDownloadUrl, isMobileDevice } from "../utils/mobileDownload";
+
 const BACKEND_STORAGE_KEY = "fluxload_custom_backend_url";
 
 /**
@@ -128,17 +130,18 @@ export function triggerDirectBrowserDownload(url: string, suggestedFilename: str
   if (typeof window === "undefined") return;
 
   const targetUrl = resolveApiUrl(url);
-  // Ensure ?download=true is passed so server issues Content-Disposition: attachment
-  const directUrl = targetUrl.includes("?")
-    ? `${targetUrl}&download=true&filename=${encodeURIComponent(suggestedFilename)}`
-    : `${targetUrl}?download=true&filename=${encodeURIComponent(suggestedFilename)}`;
+  // Deduplicate and cleanly set ?download=true&filename=... so Express never receives array params
+  const directUrl = buildDirectDownloadUrl(targetUrl, suggestedFilename);
+  const mobile = isMobileDevice(navigator.userAgent, navigator.maxTouchPoints || 0);
 
-  // Invisible anchor click
+  // Invisible anchor click — avoid target="_blank" on mobile/WebViews where popups are blocked
   const a = document.createElement("a");
   a.href = directUrl;
   a.download = suggestedFilename;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
+  if (!mobile) {
+    a.rel = "noopener noreferrer";
+  }
+  a.style.display = "none";
   document.body.appendChild(a);
   a.click();
 

@@ -85,6 +85,8 @@ import {
   type AdPlacementId,
   type WebsiteAdsConfig,
 } from "./src/utils/websiteAds.ts";
+import { extractFirstQueryString } from "./src/utils/mobileDownload.ts";
+import { pickDirectProgressiveFormat } from "./src/utils/directCdnDownload.ts";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -211,6 +213,7 @@ async function initYtDlp() {
   
   try {
     console.log("Attempting to download yt-dlp_linux binary with TLS impersonation...");
+    fs.mkdirSync(path.dirname(localTmpPath), { recursive: true });
     const res = await fetch("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux");
     if (res.ok) {
       const buffer = await res.arrayBuffer();
@@ -6595,7 +6598,7 @@ app.all(["/api/file/:jobId", "/api/jobs/:jobId/file", "/api/download/:jobId"], (
     return res.status(404).json({ error: "Media file is invalid or incomplete." });
   }
 
-  const userGivenName = typeof req.query.filename === "string" ? req.query.filename.trim() : undefined;
+  const userGivenName = extractFirstQueryString(req.query.filename) || extractFirstQueryString(req.query.name);
   let rawFilename = userGivenName || job?.filename || path.basename(filePath);
   const ext = (path.extname(filePath) || ".mp4").toLowerCase();
 
@@ -12891,6 +12894,124 @@ app.post("/api/ads/:slotId/reset-stats", (req, res) => {
     success: true,
     config: saved,
     summary: computeAdsSummary(saved),
+  });
+});
+
+// ==============================================================
+// DIRECT CDN LINK MODE (0 MB server video bandwidth when supported)
+// ==============================================================
+app.post("/api/direct-link", async (req, res) => {
+  const { url: rawUrl, type = "video", quality = "360p" } = req.body || {};
+  if (!rawUrl || typeof rawUrl !== "string") {
+    return safeJson(res, 400, { eligible: false, error: "Valid video URL is required." });
+  }
+  const normalized = extractAndNormalizeUrl(rawUrl);
+  if (!normalized) {
+    return safeJson(res, 400, { eligible: false, error: "Valid video URL is required." });
+  }
+  const targetUrl = await resolveCanonicalUrl(normalized);
+  if (isProhibitedOrTestVideo("", targetUrl)) {
+    return safeJson(res, 400, { eligible: false, error: "This video URL is not allowed." });
+  }
+
+  const cookieArgs = getCookieArgs(targetUrl);
+  const args = [
+    "--dump-single-json",
+    "--no-playlist",
+    "--no-warnings",
+    "--skip-download",
+    ...cookieArgs,
+    "--",
+    targetUrl,
+  ];
+
+  const extractPromise = new Promise<{ ok: boolean; json?: any; error?: string }>((resolve) => {
+    let settled = false;
+    const finish = (val: { ok: boolean; json?: any; error?: string }) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const child = spawn(resolvedYtDlpPath, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch {}
+      finish({ ok: false, error: "Direct link extraction timed out." });
+    }, 20000);
+
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (chunk) => {
+      stdout += chunk.toString();
+      if (stdout.length > 8 * 1024 * 1024) {
+        try { child.kill("SIGKILL"); } catch {}
+        clearTimeout(timer);
+        finish({ ok: false, error: "Metadata response too large." });
+      }
+    });
+    child.stderr?.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      finish({ ok: false, error: err.message || "Failed to execute yt-dlp." });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (code !== 0 || !stdout.trim()) {
+        finish({
+          ok: false,
+          error: (stderr || "Could not inspect this URL for direct CDN streaming.").trim().slice(0, 240),
+        });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdout.trim());
+        finish({ ok: true, json: parsed });
+      } catch {
+        finish({ ok: false, error: "Could not parse extractor metadata." });
+      }
+    });
+  });
+
+  const result = await extractPromise;
+  if (!result.ok || !result.json) {
+    return safeJson(res, 200, {
+      success: true,
+      eligible: false,
+      reason: result.error || "Direct CDN link unavailable; use standard server download.",
+    });
+  }
+
+  const info = result.json;
+  const picked = pickDirectProgressiveFormat({
+    formats: Array.isArray(info.formats) ? info.formats : [],
+    type: type === "audio" ? "audio" : "video",
+    quality: String(quality || "360p"),
+    fallbackUrl: typeof info.url === "string" ? info.url : undefined,
+    fallbackExt: typeof info.ext === "string" ? info.ext : undefined,
+  });
+
+  if (!picked.eligible || !picked.candidate) {
+    return safeJson(res, 200, {
+      success: true,
+      eligible: false,
+      title: info.title || "",
+      reason: picked.reason,
+    });
+  }
+
+  return safeJson(res, 200, {
+    success: true,
+    eligible: true,
+    directUrl: picked.candidate.directUrl,
+    title: info.title || "video",
+    ext: picked.candidate.ext,
+    qualityLabel: picked.candidate.qualityLabel,
+    filesize: picked.candidate.filesize,
+    reason: picked.reason,
   });
 });
 
